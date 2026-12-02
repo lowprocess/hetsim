@@ -12,6 +12,7 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `simulate(settings)` | Tone solver; returns a `Result` |
 | `simulate_td(settings, td)` | Time-domain solver; returns a `TDResult` |
 | `simulate_sweep(settings, points, workers)` | Steps the `mode: sweep` tones; returns a `BandSweep` |
+| `resolve()`, `pll(vco)` | Solve the phase-locked loops without solving the circuit; `pll` returns one `PLL` |
 | `Settings` | Solver options: `floor_dbm`, `max_tones`, `im_max_tones`, `tol_db`, `max_iter`, `td`, `coherent` |
 
 ## Blocks
@@ -30,6 +31,12 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `Attenuator` | `attenuator` | Flat loss |
 | `Splitter` | `splitter` | 2-way splitter or combiner |
 | `Load` | `load` | Termination |
+| `VCO` | `vco` | Tuned oscillator: `f0`, `kvco`, range, harmonics, phase noise, FM from its `tune` port |
+| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple and a noise floor |
+| `LoopFilter` | `loop_filter` | Order 1 to 4, designed from bandwidth and phase margin or given by components |
+| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8` |
+| `Multiplier` | `multiplier` | Frequency × n, conversion loss or fixed output, other harmonics |
+| `CombGenerator` | `comb` | Every harmonic, with a slope or a pulse-width envelope |
 | `Detector`, `XYPlot` | `detector`, `xyplot` | Power reading and X/Y display, for the desktop app (import from `hetsim.blocks`) |
 
 All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives the reflection from its response. `register(kind)` adds a block type, and `REGISTRY` holds them.
@@ -44,6 +51,12 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `TDResult.spectrum(ref)`, `incident_spectrum(ref)` | `TDSpectrum` from the FFT |
 | `Spectrum.band(fmin, fmax)`, `total_dbm(fmin, fmax)`, `power(label)`, `strongest(n)` | Queries |
 | `Spectrum.table(...)` | A text table |
+| `Result.plls`, `TDResult.plls` | `{VCO name: PLL}` for the loops in the circuit |
+| `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |
+| `PLL.open_loop(f)`, `closed_loop(f)`, `error(f)` | The loop's gain, lowpass and highpass |
+| `PLL.spurs()`, `noise`, `phase_noise(offset)`, `integrated_noise()` | Reference spurs and phase noise by contribution |
+| `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips` |
+| `PLL.summary()`, `noise_table()` | Text output |
 
 ## Analyses
 

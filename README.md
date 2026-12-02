@@ -34,6 +34,7 @@ print(r.incident("ant.out").table())                      # LO radiated from the
 |---|---|
 | **Solvers** | Tone solver (power), coherent tone solver (phase), and time-domain FFT solver for the exact periodic steady state |
 | **Blocks** | Sources, mixers, I/Q mixers, amplifiers, filters (analytic, ideal, Touchstone), lines, ADCs, pads, splitters, loads, and detector and X/Y display blocks |
+| **Frequency generation** | VCOs, phase detectors, loop filters of order 1 to 4, dividers, multipliers and comb generators: phase-locked loops with their lock, stability, spurs, phase noise and lock transient |
 | **Reflections** | Per-port `vswr`, measured S11 and S22, lines with real delay, and filters that reflect what they reject |
 | **Sweeps and spurs** | Tuned, swept and wideband sources, every spurious response into a band, phase noise and reciprocal mixing |
 | **Receiver analysis** | Noise figure, port match, stage-by-stage budget (IIP3, IP1dB, IIP2, SFDR, blocking), comparing architectures, Monte Carlo yield |
@@ -68,6 +69,7 @@ antenna, and how a second LO's leakage comes back through the first IF. A port's
 | `adc` | `sample_rate`, `bits`, `full_scale_dbm`, optional `snr_db`, `hd2_dbc`, `hd3_dbc`, `analog_bw`. Aliases carry the sampling frequency's symbol, e.g. `RF - adc_FS` |
 | `sparam` | Touchstone `.s2p` (\|S21\|, \|S12\|; `vswr: file` adds S11 and S22), e.g. a filter out of openEMS, mom25d or Qucs |
 | `ideal_filter`, `attenuator`, `splitter`, `load` | as named |
+| `vco`, `phase_detector`, `loop_filter`, `divider`, `multiplier`, `comb` | Oscillators, loops and frequency scaling (see Phase-locked loops and frequency generation) |
 
 **Bands and source modes.** A source tone can carry a `band` (`[88MHz, 108MHz]` or
 `"88MHz:108MHz"`), and its `mode` sets what the band means:
@@ -383,14 +385,133 @@ NF           2.89     2.90   0.12     2.56     2.73     3.12     3.28  lna.nf_db
 
 `monte_carlo()` is the same from Python.
 
+## Phase-locked loops and frequency generation
+
+Six blocks make LOs the way hardware does. Wired reference → phase detector → loop filter → VCO →
+divider → phase detector, they are a phase-locked loop:
+
+```python
+from hetsim import VCO, Circuit, Divider, Load, LoopFilter, PhaseDetector, Source, Splitter
+
+c = Circuit("synthesiser")
+c.add("ref",  Source(freq="10MHz", power=0, name="REF"))
+c.add("rdiv", Divider(n=100))                                  # 100 kHz at the detector
+c.add("pfd",  PhaseDetector(mode="pfd", icp_ma=1, leakage_na=2))
+c.add("lf",   LoopFilter(order=3, bw="5kHz", phase_margin_deg=50))
+c.add("vco",  VCO(f0="108MHz", kvco="5MHz", fmin="96MHz", fmax="122MHz", power_dbm=10, name="LO"))
+c.add("split", Splitter())
+c.add("ndiv", Divider(n=1107))
+c.add("out",  Load())
+c.chain("ref", "rdiv", "pfd", "lf", "vco", "split")           # default ports: pfd.ref, lf.in, vco.tune
+c.connect("split.a", "out")                                    # or a mixer's lo port
+c.connect("split.b", "ndiv")
+c.connect("ndiv", "pfd.fb")
+
+r = c.simulate()
+print(r["split.a"].table(ref="LO"))      # LO at 110.7 MHz, with its reference spurs: LO ± REF/100 ...
+pll = r.plls["vco"]                      # or c.pll("vco"), without solving the circuit
+print(pll.summary())
+print(pll.transient(start="98.7MHz").lock_time())
+```
+
+| type | what it models |
+|---|---|
+| `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
+| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet |
+| `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one |
+| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` stands for a fractional-N divider's average |
+| `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
+| `comb` | Every harmonic up to `max_harmonic`: `power_dbm`, `slope_db` per line, and `pulse_width_ps` for a sin(x)/x envelope. Follow it with a bandpass to pick a line |
+
+**How a loop is solved.** Before any solve, each VCO's `tune` port is traced back through the loop
+filter to a phase detector, and the detector's inputs back to their origins: the VCO itself through
+the feedback path, and a source (or another loop's VCO) through the reference path. Dividers and
+multipliers on the way set the ratio, so the VCO is put at f_ref ÷ R × N. All three solvers then see
+an oscillator at that frequency. A loop that can't lock says why and is shown free-running: the
+target outside the VCO's range (it sits at the edge), a missing path, an unstable loop, or a
+first-order loop asked to hold too far from `f0`.
+
+**Fractions of a symbol.** A divided tone is a fraction of its symbol: the VCO `LO` through a
+divide-by-8 is `LO/8`, its third harmonic `3*LO/8`, and eight of them are `LO` again. Fractions are
+kept in lowest terms, so `2*REF/100` reads `REF/50`. The VCO has its own symbol (`name`), so a
+receiver's products still read `LO - RF`.
+
+**Loop dynamics** come from the linear model L(s) = Kd · H(s) · 2π·Kvco / (N·s), with Kd the
+detector gain and H the loop filter: `pll.bandwidth` (where |L| = 1), `pll.phase_margin`,
+`pll.open_loop(f)`, `pll.closed_loop(f)` and `pll.error(f)`. A filter given by `bw` and
+`phase_margin_deg` is designed for the loop it sits in, with the phase peak at the crossover, and
+follows when the divide ratio, pump current or `kvco` changes. For orders 1 and 2 the summary lists
+the passive network that realises it. A filter given by components keeps its values, so its
+bandwidth and margin move with the loop gain, as a real one's do. A margin under 30° and a
+bandwidth over a tenth of the comparison frequency each raise a warning.
+
+**Reference spurs** are not a separate estimate: the detector puts its ripple on the tuning line as
+a wave like any other (the charge pump's leakage pulses at the comparison frequency and its
+harmonics, or a mixer-type detector's sum frequency), the loop filter attenuates it, and the VCO turns
+what arrives into FM sidebands, less what the loop takes back. The tone and time-domain solvers
+agree on them within 0.1 dB, and `pll.spurs()` gives the same figures. Probe `lf.out` to see the
+ripple itself.
+
+**Phase noise.** In a locked loop the VCO's tone carries the loop's phase noise: the reference's
+profile raised by 20·log(f_vco / f_ref) and the detector's floor raised by 10·log(f_pd) + 20·log(N),
+both through the loop's lowpass, plus the VCO's own profile through its highpass. `pll.noise` holds
+each contribution, `pll.integrated_noise()` the rms phase error and jitter. Everything downstream
+uses it as it would a source's profile: the RBW trace, `phase_noise_skirts()`, reciprocal mixing
+and the time-domain solver. Profiles are carried past their ends on their end slopes inside the
+loop, so the VCO's unlisted close-in noise is what the loop removes rather than a step in the result.
+A multiplier or comb raises its input's noise and spurs by 20·log(n), and a divider lowers them by
+the same.
+
+**Lock transient.** `pll.transient(start=...)` runs acquisition from the VCO sitting at another
+frequency: frequency, tuning voltage and phase error against time, with `lock_time(tol)` and
+`cycle_slips`. It is a behavioural, phase-domain model. The detector's output is averaged over each
+time step and the loop filter is solved exactly, so pull-in, cycle slipping, overshoot and settling
+are there, and the ripple inside one reference cycle isn't. For small steps it matches the linear
+closed loop's step response within 0.2 % of the step (1.2 % with an order-1 filter). A mixer-type detector fails to pull in from far away, as
+a real one does.
+
+With the same 5 kHz bandwidth and 50° margin, from `examples/pll_example.py`:
+
+| Loop filter order | Spur at 100 kHz | At 200 kHz | Lock, 98.7 → 110.7 MHz |
+|---|---|---|---|
+| 1 | −65.5 dBc | −71.5 dBc | 969 µs |
+| 2 | −80.4 dBc | −92.4 dBc | 471 µs |
+| 3 | −85.5 dBc | −103.0 dBc | 615 µs |
+| 4 | −87.0 dBc | −109.3 dBc | 633 µs |
+
+![Left: the frequency error overshooting by 3 MHz and settling within 1 ppm after 0.6 ms. Middle: open-loop gain crossing 0 dB at 5 kHz, and the closed loop peaking 3 dB just below it. Right: phase noise, with the detector's and reference's contributions flat in the loop and the VCO's own taking over above 5 kHz.](examples/pll_loop.png)
+
+```
+python -m hetsim pll examples/pll_synthesiser.yaml --noise                 # lock, margin, spurs, phase noise, lock time
+python -m hetsim pll examples/pll_synthesiser.yaml --from 98.7MHz --plot pll.png
+```
+
+**Without a loop.** A `vco` with nothing behind `tune` is an oscillator at `f0`. A `multiplier` or a
+`comb` with a bandpass makes a fixed LO from a clean reference (`examples/comb_multiplier_lo.yaml`),
+and a `divider` makes a prescaled or half-rate LO. These three take the strongest input tone as
+their carrier, and they limit: other tones near it count as its phase modulation and scale with it,
+a pair of sidebands in full and a lone one by half on each side.
+
+**What isn't modelled:** a fractional-N divider's own spurs and noise, the loop filter's resistor
+noise, charge-pump mismatch and dead zone, the pump's voltage compliance, and offset (mixer) loops.
+An unlocked loop's beat note isn't put on the spectrum; the transient shows it.
+
 ## Analysis in the viewers
 
 Both viewers have all of this for the circuit as the sliders have it: in the desktop app under
-**Analysis > Noise figure, VSWR and budget…**, and in the browser viewer behind the **Analysis**
+**Analysis > Noise figure, VSWR, budget and PLL…**, and in the browser viewer behind the **Analysis**
 button. Text tables come with charts where there is a curve to draw: NF and gain across a band, VSWR
 and return loss across frequency, each figure against a varied parameter, and the share of Monte
 Carlo runs at or below each value of a figure. Each chart holds one measure, and a list picks
 between them. Monte Carlo runs while you wait, so start with few runs on a large circuit.
+
+**PLL loop** gives a loop's summary with six charts: frequency error, tuning voltage and phase
+error while locking, loop gain and phase, and phase noise in the loop against the VCO free-running.
+The schematic draws the new blocks with their own symbols, and both viewers show a line for each
+locked loop under the plots (`vco: locked at 110.7 MHz (1107 × 100 kHz), loop bandwidth 5 kHz...`).
+Drag the divider's `n` to retune, or the loop filter's `bw`, `phase_margin_deg` and `order` to watch
+the spurs and the phase-noise skirt move. An output wired to an input on its left, as a loop's
+feedback is, is routed round the blocks.
 
 ## Comparing architectures
 
@@ -697,6 +818,8 @@ Each netlist's header lists the commands to run on it.
 | `hf_dual_conversion.yaml`, `hf_single_vs_dual.py` | An HF receiver taken straight to 455 kHz, with 0 dB image rejection, against up-conversion to 45 MHz and a second conversion, with about 80 dB |
 | `td_vs_tone.py` | A two-tone LNA test into compression in both solvers, and the VHF IF spectrum from each |
 | `vhf_noise_match.yaml` | Noise figure, `vswr` per port and against frequency, port match, and tolerances with yield |
+| `pll_synthesiser.yaml`, `pll_example.py` | The VHF receiver with its LO from a PLL synthesiser, tuned by the divide ratio; loop filter order and bandwidth against spurs, lock time and phase noise |
+| `comb_multiplier_lo.yaml` | A fixed 2 GHz LO from a 100 MHz reference: comb generator, bandpass and doubler, with the reference's noise 26 dB up |
 | `rx_superhet.yaml`, `rx_direct_conversion.yaml` | Two architectures compared in one budget table: `iq_mixer`, `adc` and anti-alias filters |
 | `vhf_cable.yaml` | A `line` between two mismatches, whose standing wave only the coherent solver shows |
 | `vhf_reactive.yaml` | Reactive filters ahead of the LNA and after the mixer |
@@ -714,15 +837,19 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 - A `line` is matched, and its loss is flat.
 - Noise figure adds noise in power, and neither tone solver draws noise on a spectrum.
 - The coherent tone solver doesn't sum different products on one frequency. The time-domain solver does.
+- A phase-locked loop's lock transient is an averaged phase-domain model, without the ripple inside a reference cycle.
 
 ## Tests
 
-`pytest tests` runs 391 checks. They compare against hand-calculated values:
+`pytest tests` runs 452 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add
 coherently in the TD solver. Reactive filters are checked against LC ladders built from
 textbook element values, and every example netlist has to simulate and settle. Viewer
 back-end tests cover parameter discovery, edits, frequency snapping and the HTTP API.
+Phase-locked loops are checked against the textbook second-order design, the passive ladder's own
+circuit equations, Bessel sideband levels, the leakage-spur formula and the linear closed loop's
+step response.
 
 Licence: GPL-3.0-or-later.

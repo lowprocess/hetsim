@@ -35,8 +35,9 @@ def _tilde(path: QPainterPath, y: float):
         path.quadTo(x + 4, y - 6 if x != 28 else y + 6, x + 8, y)
 
 
-def symbol(kind: str, response: str | None):
-    """(body path, glyph path, glyph text, insets) for a block type; body drawn filled."""
+def symbol(kind: str, response=None):
+    """(body path, glyph path, glyph text, insets) for a block type; body drawn filled. `response` is the
+    parameter the symbol shows: a filter's response, a phase detector's mode, a divider's or multiplier's n."""
     body, glyph, text = QPainterPath(), QPainterPath(), None
     boxed = {"l": 10, "r": 10, "t": 4, "b": 44}
     if kind == "amplifier":
@@ -58,6 +59,17 @@ def symbol(kind: str, response: str | None):
         glyph.quadTo(21, 14, 26, 24)
         glyph.quadTo(31, 34, 36, 24)
         return body, glyph, None, {"l": 10, "r": 22, "t": 8, "b": 39}
+    if kind == "vco":          # an oscillator with the arrow of a variable part
+        body.addEllipse(QPointF(32, 24), 17, 17)
+        glyph.moveTo(23, 26)
+        glyph.quadTo(27.5, 17, 32, 26)
+        glyph.quadTo(36.5, 35, 41, 26)
+        glyph.moveTo(21, 36)
+        glyph.lineTo(43, 12)
+        glyph.lineTo(37, 13)
+        glyph.moveTo(43, 12)
+        glyph.lineTo(42, 18)
+        return body, glyph, None, {"l": 15, "r": 15, "t": 7, "b": 41}
     if kind == "load":
         body.addRoundedRect(QRectF(12, 8, 40, 32), 3, 3)
         return body, glyph, "50 Ω", {"l": 12, "r": 12, "t": 8, "b": 40}
@@ -97,6 +109,20 @@ def symbol(kind: str, response: str | None):
         glyph.moveTo(18, 34)
         glyph.cubicTo(24, 34, 26, 14, 30, 14)
         glyph.cubicTo(34, 14, 36, 30, 46, 22)
+    elif kind == "loop_filter":   # a lowpass
+        glyph.moveTo(15, 16)
+        glyph.lineTo(30, 16)
+        glyph.cubicTo(38, 16, 40, 34, 49, 34)
+    elif kind == "comb":          # its lines
+        glyph.moveTo(14, 36)
+        glyph.lineTo(50, 36)
+        for x, top in ((18, 12), (24, 15), (30, 18), (36, 22), (42, 26), (48, 30)):
+            glyph.moveTo(x, 36)
+            glyph.lineTo(x, top)
+    elif kind == "phase_detector":
+        text = "φ ×" if response == "mixer" else "PFD"
+    elif kind in ("divider", "multiplier"):
+        text = ("÷ " if kind == "divider" else "× ") + ("N" if response is None else f"{float(response):.6g}")
     elif kind == "sparam":
         text = "S21"
     else:
@@ -175,6 +201,25 @@ def details(b: dict, groups: list, readings: dict | None = None) -> list[str]:
         return [f"{v('detect')} · {v('scale') or 'log'} · {band}", "" if r is None else _fmt_reading(r)]
     if t == "splitter":
         return [join(opt("excess_loss_db", "+", "dB"), opt("isolation_db", "iso", "dB"))]
+    num = lambda x: f"{float(x):.6g}"  # noqa: E731
+    if t == "vco":
+        tune = rng(v("fmin"), v("fmax")) if v("fmin") is not None and v("fmax") is not None else None
+        return [x for x in (join(f"f0 {f(v('f0'))}", f"{f(v('kvco'))}/V"), join(tune, opt("power_dbm", ""))) if x]
+    if t == "phase_detector":
+        if v("mode") == "mixer":
+            return [f"mixer type · {num(v('kd'))} V/rad"]
+        return [x for x in (f"pump {num(v('icp_ma'))} mA", join(opt("leakage_na", "leak", "nA"),
+                                                                opt("noise_floor_dbc_hz", "floor", "dBc/Hz"))) if x]
+    if t == "loop_filter":
+        if v("bw") is None:
+            return [f"order {v('order')}", "as built (components)"]
+        return [f"order {v('order')}", join(f"{f(v('bw'))}", opt("phase_margin_deg", "margin", "°"))]
+    if t == "divider":
+        return [f"÷ {num(v('n'))}", opt("power_dbm", "")]
+    if t == "multiplier":
+        return [f"× {num(v('n'))}", opt("power_dbm", "") or opt("conversion_loss_db", "CL", "dB")]
+    if t == "comb":
+        return [f"lines 1 to {v('max_harmonic')}", join(opt("power_dbm", ""), opt("slope_db", "−", "dB/line"))]
     if t == "source":
         g = next((x for x in groups if x["block"] == b["name"]), None)
         tones = [p for p in (g["params"] if g else []) if p["path"].endswith(".freq") and p["path"].count(".") == 2]
@@ -276,8 +321,9 @@ class BlockItem(QGraphicsItem):
         return p
 
     def paint(self, qp: QPainter, opt, widget=None):
-        resp = _param_of(self.view.groups, self.name, "response")
-        body, glyph, text, inset = symbol(self.b["type"], resp)
+        # the one parameter a symbol shows: a filter's response, a detector's type, a divide or multiply ratio
+        key = {"phase_detector": "mode", "divider": "n", "multiplier": "n"}.get(self.b["type"], "response")
+        body, glyph, text, inset = symbol(self.b["type"], _param_of(self.view.groups, self.name, key))
         sel = self.isSelected()
         line = theme.c("accent") if sel else theme.c("text-secondary")
         lead = QPainterPath()

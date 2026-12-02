@@ -16,6 +16,14 @@ mixer       the LO is the strongest bin at the LO port, rebuilt as a clean
             those terms imply. IIP3 is a cubic on the RF input ahead of the 1x1
             term; IIP2 is c * x^2 straight to the output.
 filters     complex response (with phase) applied per FFT bin.
+vco         cos of a phase: the carrier's ramp, its phase noise, and the integral of the tuning-line
+            waveform times kvco (exact FM), less what a locked loop takes back.
+divider, multiplier, comb
+            the input's phase is taken from its analytic signal around the strongest bin, scaled, and
+            each output line is the cosine of a multiple of it. Sidebands and noise scale with it.
+phase detector, loop filter
+            the detector's ripple (leakage pulses, or the sum frequency) and the filter's response.
+            The lock itself is found beforehand (hetsim.pll), not by iterating round the loop.
 
 Outputs of nonlinear blocks are AC-coupled (mean removed), as real chains are.
 
@@ -30,7 +38,8 @@ import zlib
 
 import numpy as np
 
-from ..blocks import ADC, Amplifier, IQMixer, Load, Mixer, Source, Splitter, TwoPort
+from ..blocks import ADC, VCO, Amplifier, IQMixer, Load, LoopFilter, Mixer, PhaseDetector, Source, Splitter, TwoPort
+from ..blocks.pll import Z0, _PhaseScaler
 from ..blocks.sources import tone_phase
 
 TD_MODELS: dict[type, callable] = {}
@@ -383,3 +392,133 @@ def _adc(b: ADC, inc, ctx):
     out = sfft.irfft(y, ctx.n)
     ctx.cache["adc"] = (x, out)
     return {"out": out}
+
+
+# ---------------------------------------------------------------- PLL blocks
+@td_model(VCO)
+def _vco(b: VCO, inc, ctx):
+    from scipy import fft as sfft
+    t = b.tone
+    key = ("vco", ctx.n, ctx.fs, ctx.seed, t.name, t.freq, t.power, t.phase_noise, tuple(b.harmonics_dbc))
+    base = ctx.cache.get(key)
+    if base is None:
+        ctx.cache.clear()
+        kb = int(round(t.freq / ctx.df))
+        phase = 2 * np.pi * kb * np.arange(ctx.n) / ctx.n + tone_phase(ctx.seed, t.name, None)
+        phi = _phase_noise(t, ctx) if t.phase_noise else None
+        if phi is not None:
+            phase = phase + phi
+        base = ctx.cache[key] = (kb, phase)
+    kb, phase = base
+    v = inc["tune"]
+    fm = v.any() and b.modulated
+    hit = ctx.cache.get("out")
+    if hit is not None and (hit[0] is v or (hit[0] is None and not fm)):
+        return {"out": hit[1]}
+    if fm:      # phase = 2 pi kvco * integral of the tuning voltage, per bin: V * kvco / (j f)
+        phase = phase + sfft.irfft(sfft.rfft(v) * b.fm_gain(ctx.f), ctx.n)
+    x = ctx.zeros()
+    for k, dbc in [(1, 0.0)] + list(enumerate(b.harmonics_dbc, start=2)):
+        if k * kb >= ctx.n // 2:
+            ctx.warn(f"{k}x {t.name} at {k * t.freq:g} Hz is above Nyquist; not generated")
+            continue
+        x += ctx.amp(t.power + dbc) * np.cos(k * phase)
+    x.flags.writeable = False
+    ctx.cache["out"] = (v if fm else None, x)
+    return {"out": x}
+
+
+def _carrier(x, ctx):
+    """Strongest bin of a waveform: (bin, phase there), or None for silence."""
+    from scipy import fft as sfft
+    X = sfft.rfft(x)
+    X[0] = 0
+    k = int(np.argmax(np.abs(X)))
+    return (k, float(np.angle(X[k])), X) if abs(X[k]) > 0 else None
+
+
+@td_model(PhaseDetector)
+def _phase_detector(b: PhaseDetector, inc, ctx):
+    from scipy import fft as sfft
+    r, f = inc["ref"], inc["fb"]
+    hit = ctx.cache.get("pd")
+    if hit is not None and hit[0] is r and hit[1] is f:
+        return {"out": hit[2]}
+    Y = np.zeros(ctx.n // 2 + 1, complex)
+    top = len(Y) - 1
+    cr = _carrier(r, ctx) if r.any() else None
+    cf = _carrier(f, ctx) if f.any() else None
+    if b.mode == "pfd":
+        if cr and b.leak:        # the pump's pulses making up the leakage: a current, as volts across Z0
+            for h in range(1, b.ripple_harmonics + 1):
+                if h * cr[0] < top:
+                    Y[h * cr[0]] += 2 * b.leak * Z0 * ctx.n / 2 * np.exp(1j * h * cr[1])
+    elif cr and cf:
+        a = b.kd_v * ctx.n / 2
+        if cr[0] + cf[0] < top:
+            Y[cr[0] + cf[0]] += a * np.exp(1j * (cr[1] + cf[1]))
+        d = cr[0] - cf[0]        # the beat note of a loop out of lock; in lock it is DC, the tuning voltage itself
+        if d:
+            Y[abs(d)] += a * np.exp(1j * (cr[1] - cf[1]) * (1 if d > 0 else -1))
+    y = sfft.irfft(Y, ctx.n)
+    ctx.cache["pd"] = (r, f, y)
+    return {"out": y}
+
+
+@td_model(LoopFilter)
+def _loop_filter(b: LoopFilter, inc, ctx):
+    x = inc["in"]
+    if b.zpk is None:
+        if x.any():
+            ctx.warn("this loop filter is given by bw and phase margin, which only mean something inside a "
+                     "phase-locked loop; here it passes nothing")
+        return {}
+    key = ("h", ctx.n, ctx.fs, b.sig())
+    h = ctx.cache.get(key)
+    if h is None:
+        ctx.cache.clear()
+        h = ctx.cache[key] = b.s21_c(ctx.f)
+    return {"out": ctx.filt(x, h)}
+
+
+@td_model(_PhaseScaler)
+def _phase_scaler(b: _PhaseScaler, inc, ctx):
+    """Divider, multiplier and comb: lines at multiples of the input carrier's scaled phase."""
+    from scipy import fft as sfft
+    x = inc["in"]
+    if not x.any():
+        return {}
+    hit = ctx.cache.get("ps")
+    if hit is not None and hit[0] is x:
+        return {"out": hit[1]}
+    k, _, X = _carrier(x, ctx)
+    # the carrier's phase with whatever modulates it: the analytic signal of the bins around it
+    w = max(1, k // 2)
+    Z = np.zeros(ctx.n, complex)
+    a, z = max(1, k - w), min(len(X) - 1, k + w + 1)
+    Z[a:z] = 2 * X[a:z]
+    idx = np.arange(ctx.n)
+    dev = np.unwrap(np.angle(sfft.ifft(Z) * np.exp(-2j * np.pi * k * idx / ctx.n)))   # off the carrier's own ramp
+    amp = 2 * abs(X[k]) / ctx.n
+    p_in = 10 * math.log10(amp * amp / (2 * ctx.impedance)) + 30
+    ratio = float(b.ratio)
+    if hasattr(b, "_f_in"):
+        b._f_in = k * ctx.df
+    k1 = int(round(k * ratio))
+    if abs(k * ratio - k1) > 1e-6:
+        ctx.warn(f"output at {k * ratio * ctx.df:g} Hz isn't on the {ctx.df:g} Hz grid; moved to {k1 * ctx.df:g} Hz. "
+                 "Refine the resolution so it holds this frequency")
+    phase = 2 * np.pi * k1 * idx / ctx.n + ratio * dev
+    y = ctx.zeros()
+    lost = 0
+    for kk, lvl in b.lines(p_in):
+        if lvl == -math.inf:
+            continue
+        if kk * k1 >= ctx.n // 2 or kk * k1 == 0:
+            lost += 1
+            continue
+        y += ctx.amp(lvl) * np.cos(kk * phase)
+    if lost:
+        ctx.warn(f"{lost} output line(s) above Nyquist or at DC; not generated")
+    ctx.cache["ps"] = (x, y)
+    return {"out": y}

@@ -18,14 +18,14 @@ import numpy as np
 
 from .. import analysis
 from ..analysis import band_sweep, output_grid_fractions, phase_noise_skirts
-from ..spectrum import vec_coeff
+from ..spectrum import sym_split, vec_coeff
 from ..blocks import REGISTRY, SPUR_PRESETS
-from ..blocks.sources import MODES, SPACINGS, SWEEP_POINTS, WIDEBAND_POINTS, ToneSpec, parse_band
+from ..blocks.sources import MODES, SPACINGS, SWEEP_POINTS, WIDEBAND_POINTS, ToneSpec, parse_band, parse_phase_noise
 from ..circuit import Settings
 from ..netlist import from_dict, to_dict
 from ..units import fmt_freq, parse_db, parse_freq
 
-FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw"}
+FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco"}
 CHOICES = {
     "response": ["lowpass", "highpass", "bandpass", "bandstop"],
     "family": ["butter", "cheby1", "cheby2", "ellip", "bessel"],
@@ -34,9 +34,15 @@ CHOICES = {
     "detect": ["peak", "total"],
     "scale": ["log", "linear"],
     "sideband": ["upper", "lower"],
+    "mode": ["pfd", "mixer"],
 }
 BOOLS = {"harmonics"}
-SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc"}
+SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
+        "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r1"}   # a loop filter's components: edit them in the netlist
+INTS = {"order", "max_order", "bits", "n", "max_harmonic"}
+UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "", "v0": "V", "icp_ma": "mA",
+         "kd": "V/rad", "leakage_na": "nA", "noise_floor_dbc_hz": "dBc/Hz", "pole_ratio": "", "duty": "",
+         "pulse_width_ps": "ps", "n": ""}
 
 # what File > New starts from: the smallest circuit the model accepts, to build on
 NEW_CIRCUIT = """\
@@ -73,6 +79,11 @@ RANGES = {
     "delay_ns": (0, 1000, 0.1, 5), "length_m": (0, 300, 0.01, 1), "velocity_factor": (0.1, 1, 0.01, 0.66),
     "bits": (4, 24, 1, 14), "full_scale_dbm": (-20, 30, 0.5, 10), "snr_db": (20, 120, 0.5, 70),
     "hd2_dbc": (-120, -30, 1, -80), "hd3_dbc": (-120, -30, 1, -80),
+    "power_dbm": (-60, 30, 0.5, 0), "v0": (0, 10, 0.05, 0), "icp_ma": (0.01, 10, 0.01, 1), "kd": (0.01, 5, 0.01, 0.5),
+    "leakage_na": (0, 1000, 0.1, 1), "noise_floor_dbc_hz": (-240, -180, 0.5, -215),
+    "phase_margin_deg": (10, 85, 0.5, 50), "pole_ratio": (0.05, 1, 0.01, 1), "n": (1, 2000, 1, 2),
+    "duty": (0.05, 0.95, 0.01, 0.5), "max_harmonic": (1, 100, 1, 5), "slope_db": (0, 10, 0.1, 0),
+    "pulse_width_ps": (1, 100000, 1, 100),
 }
 ISO = (0, 100, 0.5, 40)
 SWEEP_BUDGET_S = 0.5   # time the viewer spends on a band sweep per update (automatic steps)
@@ -141,11 +152,18 @@ ADD_DEFAULTS = {
     "attenuator": {"loss_db": 3},
     "splitter": {},
     "load": {},
+    "vco": {"f0": "100MHz", "kvco": "10MHz", "power_dbm": 0},
+    "phase_detector": {"mode": "pfd", "icp_ma": 1},
+    "loop_filter": {"order": 3, "bw": "10kHz", "phase_margin_deg": 50},
+    "divider": {"n": 10},
+    "multiplier": {"n": 2, "conversion_loss_db": 10},
+    "comb": {"max_harmonic": 10, "power_dbm": -10},
     "detector": {"detect": "peak"},
     "xyplot": {},
 }
 _PREFIX = {"source": "src", "amplifier": "amp", "mixer": "mix", "iq_mixer": "iq", "adc": "adc", "line": "line", "filter": "flt", "ideal_filter": "flt",
-           "attenuator": "att", "splitter": "split", "load": "load", "detector": "det", "xyplot": "xy"}
+           "attenuator": "att", "splitter": "split", "load": "load", "detector": "det", "xyplot": "xy",
+           "vco": "vco", "phase_detector": "pd", "loop_filter": "lf", "divider": "div", "multiplier": "mult", "comb": "comb"}
 _NAME = re.compile(r"[A-Za-z_][\w-]*$")
 _KEY = re.compile(r"""["']?([^"'\s:#\-\[{][^"':]*?)["']?[ \t]*:(?:[ \t]|$)""")
 
@@ -288,6 +306,19 @@ def source_freqs(d):
     return out
 
 
+def grid_freqs(d: dict, base_dir=None) -> list:
+    """Every frequency the FFT grid should hold. With a VCO or a divider these aren't in the netlist:
+    where a loop locks, and what a divider puts out, come from solving the circuit once."""
+    if not any(spec.get("type") in ("vco", "divider") for spec in d["blocks"].values()):
+        return source_freqs(d)
+    try:
+        c, st = from_dict(d, base_dir)
+        c.simulate(st)
+        return c.grid_freqs()
+    except Exception:  # noqa: BLE001  - a half-built circuit still gets a grid
+        return source_freqs(d)
+
+
 def _is_freq_path(path: str) -> bool:
     last = path.split(".")[-1]
     return last in FREQ_KEYS or last == "freq" or ".band." in path
@@ -392,7 +423,10 @@ def describe(d: dict) -> list[dict]:
             optional = p.default is None
             enabled = raw is not None
             entry = {"path": pname, "label": pname, "optional": optional, "enabled": enabled}
-            if pname in CHOICES:
+            if pname == "phase_noise":     # a VCO's free-running profile: the same editor as a source tone's
+                pn = parse_phase_noise(raw)
+                entry.update(kind="pn", label="phase noise", value=[list(x) for x in pn] if pn else PN_EXAMPLE)
+            elif pname in CHOICES:
                 if isinstance(raw, dict) or (pname == "spur_table" and isinstance(raw, str)
                                              and raw not in SPUR_PRESETS):
                     continue  # a table loaded from a file / inline dict: not editable here
@@ -404,6 +438,10 @@ def describe(d: dict) -> list[dict]:
                 v = parse_freq(raw) if raw is not None else None
                 if v is None:
                     v = _filter_guess(pname, spec)
+                    if kind == "vco":      # a tuning range to start from: 10 % either side
+                        v = parse_freq(spec["f0"]) * (0.9 if pname == "fmin" else 1.1)
+                    elif kind == "loop_filter":
+                        v = 10e3
                 entry.update(kind="freq", value=v, scale="log", min=v / 10, max=v * 10, snap=False)
                 if kind == "filter":
                     # show the description the filter actually uses; hide the rest
@@ -421,13 +459,16 @@ def describe(d: dict) -> list[dict]:
             else:
                 lo, hi, step, fallback = RANGES.get(pname, ISO if pname.endswith("isolation_db") else GENERIC)
                 v = parse_db(raw) if raw is not None else fallback
-                if pname in ("order", "max_order", "bits"):
-                    entry.update(kind="int", value=int(v), min=lo, max=hi, step=1)
+                if pname in INTS and float(v).is_integer():
+                    entry.update(kind="int", value=int(v), min=lo, max=max(hi, int(v)), step=1)
                 else:
-                    unit = (":1" if pname == "vswr" else "ns" if pname == "delay_ns" else "m" if pname == "length_m"
-                            else "" if pname == "velocity_factor" else "deg" if pname.endswith("_deg") else "dBc" if pname.endswith("_dbc")
+                    unit = (UNITS[pname] if pname in UNITS else "deg" if pname.endswith("_deg") else "dBc" if pname.endswith("_dbc")
                             else "dBm" if pname.endswith("_dbm") else "dB")
                     entry.update(kind="number", value=v, min=min(lo, v), max=max(hi, v), step=step, unit=unit)
+                if kind == "phase_detector" and pname in ("icp_ma", "leakage_na", "kd"):
+                    entry["when"] = {"mode": ["mixer"] if pname == "kd" else ["pfd"]}
+                if kind == "loop_filter" and pname == "pole_ratio":
+                    entry["when"] = {"order": [3, 4]}
                 if kind == "filter" and pname == "ripple_db":
                     entry["when"] = {"family": ["cheby1", "ellip"]}
                 if kind == "filter" and pname == "stop_db":
@@ -551,7 +592,7 @@ class ViewerModel:
         # netlist source shown in the browser editor; keeps the file's comments and layout
         self.text = text if text is not None else dump_text(base, self.format)
         self.disk_text = text   # what the file held when last read or written
-        self.default_resolution = _gcd_hz(source_freqs(base))
+        self.default_resolution = _gcd_hz(grid_freqs(base, base_dir))
         self.lock = threading.Lock()
         self._blocks: dict = {}   # name -> (spec json, block); unchanged blocks keep their TD caches
 
@@ -743,7 +784,7 @@ class ViewerModel:
         with self.lock:
             self.base = to_dict(c, st)
             self.text = text
-            self.default_resolution = _gcd_hz(source_freqs(self.base))
+            self.default_resolution = _gcd_hz(grid_freqs(self.base, self.base_dir))
         return self.info()
 
     def save(self, force: bool = False) -> None:
@@ -783,11 +824,14 @@ class ViewerModel:
         d, snapped = apply_edits(self.base, req.get("params", {}), res if solver != "tone" else None,
                                  req.get("tone_freqs"))
         frame = bool(req.get("sweep_frame"))   # an animation frame: the sweep and X/Y plots are kept as they were
-        has_pn = any(t.get("phase_noise") for b in d["blocks"].values() for t in b.get("tones") or [])
+        has_pn = any(t.get("phase_noise") for b in d["blocks"].values() for t in b.get("tones") or []) or \
+            any(b.get("phase_noise") or b.get("noise_floor_dbc_hz") is not None for b in d["blocks"].values())
         if not req.get("phase_noise", True):   # the header's switch: drop it for this update
             for b in d["blocks"].values():
                 for t in b.get("tones") or []:
                     t.pop("phase_noise", None)
+                b.pop("phase_noise", None)            # a VCO's own, and its detector's floor
+                b.pop("noise_floor_dbc_hz", None)
         rbw = float(req["rbw"]) if req.get("rbw") else None
         min_dbm = float(req.get("min_dbm", -200))
         probe = req["probe"]
@@ -798,6 +842,7 @@ class ViewerModel:
             t_tone = time.perf_counter()
             tone_result = c.simulate(st)
             t_tone = time.perf_counter() - t_tone
+            out["notes"] = [pll_line(p) for p in tone_result.plls.values() if p.locked]
             tone_spec = tone_result.incident(probe) if incident else tone_result[probe]
             fund = fundamental_test(c)
             out["tone"] = [{"f": t.freq, "p": t.power_dbm, "label": t.label, "order": t.order, "fund": fund(t.vec)}
@@ -915,7 +960,7 @@ class FileChangedError(RuntimeError):
 
 
 def lo_sources(c) -> set[str]:
-    """Source blocks that drive a mixer's LO port, traced back through two-ports and splitters."""
+    """Sources and VCOs that drive a mixer's LO port, traced back through two-ports and splitters."""
     out = set()
     for name, b in c.blocks.items():
         if "lo" not in b.ports:
@@ -925,7 +970,7 @@ def lo_sources(c) -> set[str]:
             seen.add(port)
             blk, p = c.wires[port]
             other = c.blocks[blk]
-            if other.kind == "source":
+            if other.kind in ("source", "vco"):
                 out.add(blk)
                 break
             if other.kind == "splitter" and p in ("a", "b"):
@@ -947,11 +992,18 @@ def fundamental_test(c):
     def test(vec) -> bool:
         if len(vec) < 2 or any(abs(k) != 1 for _, k in vec):
             return False
-        blocks = [owner.get(s) for s, _ in vec]
+        blocks = [owner.get(s) or owner.get(sym_split(s)[0]) for s, _ in vec]   # a divided LO is still that LO
         if None in blocks or len(set(blocks)) != len(blocks):
             return False
         return sum(b not in los for b in blocks) == 1
     return test
+
+
+def pll_line(p) -> str:
+    """A locked loop in one line, for the viewers' message area."""
+    div = f"{p.n:.10g} x {fmt_freq(p.f_pd, 6)}"
+    return (f"{p.vco}: locked at {fmt_freq(p.freq, 10)} ({div}), loop bandwidth {fmt_freq(p.bandwidth, 3)}, "
+            f"phase margin {p.phase_margin:.0f}°, tuning voltage {p.vtune:.2f} V")
 
 
 def _finite_or_none(x: float):

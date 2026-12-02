@@ -1,0 +1,75 @@
+# The VHF receiver of vhf_single_conversion.yaml, with its LO made by a PLL synthesiser.
+# A 10 MHz reference divided by 100 gives a 100 kHz comparison frequency, so the feedback divider N
+# tunes the LO in 100 kHz steps: N = 1107 is 110.7 MHz, which puts 100 MHz on the 10.7 MHz IF.
+#   python -m hetsim pll examples/pll_synthesiser.yaml --noise           # lock, margin, spurs, phase noise, lock time
+#   python -m hetsim pll examples/pll_synthesiser.yaml --from 98.7MHz --plot pll.png
+#   python -m hetsim run examples/pll_synthesiser.yaml -p split.a --min-dbm -120     # the LO and its reference spurs
+#   python -m hetsim view examples/pll_synthesiser.yaml                  # drag N, the loop bandwidth or the filter order
+name: VHF receiver with a synthesised LO
+settings:
+  floor_dbm: -200
+blocks:
+  ant:
+    type: source
+    tones:
+      - {name: RF,  freq: 100MHz,   power: -80}   # wanted
+      - {name: B1,  freq: 100.4MHz, power: -30}   # a strong neighbour: the LO's phase noise mixes it onto the IF
+  pre:   {type: filter, response: bandpass, family: butter, order: 3, f1: 88MHz, f2: 108MHz, insertion_loss_db: 1.5}
+  lna:   {type: amplifier, gain_db: 15, oip3_dbm: 30, op1db_dbm: 18, reverse_isolation_db: 30}
+  ref:                                            # a crystal oscillator
+    type: source
+    tones:
+      - {name: REF, freq: 10MHz, power: 0, phase_noise: [[100Hz, -125], [1kHz, -145], [10kHz, -155], [1MHz, -158]]}
+  rdiv:  {type: divider, n: 100}                  # 10 MHz / 100: the channel spacing
+  pfd:   {type: phase_detector, mode: pfd, icp_ma: 1, leakage_na: 2, noise_floor_dbc_hz: -218}
+  lf:    {type: loop_filter, order: 3, bw: 5kHz, phase_margin_deg: 50}   # designed for this loop; try order 2 or 4
+  vco:
+    type: vco
+    name: LO
+    f0: 108MHz            # free-running, at 0 V
+    kvco: 5MHz            # per volt
+    fmin: 96MHz
+    fmax: 122MHz
+    power_dbm: 10
+    harmonics_dbc: [-30, -40]
+    phase_noise: [[1kHz, -70], [10kHz, -95], [100kHz, -118], [1MHz, -140], [10MHz, -155]]   # free-running
+  split: {type: splitter}                         # half to the mixer, half back to the divider
+  ndiv:
+    type: divider
+    n: 1107                                       # LO = N x 100 kHz
+    limits: {n: [987, 1187]}                      # 98.7 to 118.7 MHz: tunes 88 to 108 MHz
+  mix:
+    type: mixer
+    conversion_loss_db: 6
+    lo_rf_isolation_db: 35
+    lo_if_isolation_db: 30
+    rf_if_isolation_db: 25
+    iip3_dbm: 15
+    spur_table: dbm_generic
+    lo_drive_dbm: 7
+  iff:   {type: filter, response: bandpass, family: cheby1, order: 4, f0: 10.7MHz, bw: 200kHz, ripple_db: 0.5, max_rejection_db: 90}
+  ifamp: {type: amplifier, gain_db: 20, oip3_dbm: 25}
+chain: [ant, pre, lna, mix, iff, ifamp]
+wires:
+  - [ref.out, rdiv.in]
+  - [rdiv.out, pfd.ref]
+  - [pfd.out, lf.in]
+  - [lf.out, vco.tune]
+  - [vco.out, split.sum]
+  - [split.a, mix.lo]
+  - [split.b, ndiv.in]
+  - [ndiv.out, pfd.fb]
+layout:
+  ref:   {x: 0, y: 0}
+  rdiv:  {x: 150, y: 0}
+  pfd:   {x: 300, y: 0}
+  lf:    {x: 450, y: 0}
+  vco:   {x: 600, y: 0}
+  split: {x: 750, y: 0}
+  ndiv:  {x: 520, y: -150}
+  ant:   {x: 450, y: 240}
+  pre:   {x: 600, y: 240}
+  lna:   {x: 750, y: 240}
+  mix:   {x: 900, y: 240}
+  iff:   {x: 1050, y: 240}
+  ifamp: {x: 1200, y: 240}

@@ -33,6 +33,17 @@ class Settings:
     tol_deg: float = 0.01           # coherent solver: phase convergence tolerance
 
 
+def settle_warnings(circuit, warnings: dict, arrived) -> None:
+    """Drop warnings that only described an early round of the iteration. A mixer at the end of a long LO
+    chain (a multiplier and its filters, a synthesiser) sees its signal before its LO has travelled down
+    to it, and says so; `arrived(port)` tells whether a wave reached that port in the end."""
+    for name, b in circuit.blocks.items():
+        if "lo" in b.ports and name in warnings and arrived((name, "lo")):
+            warnings[name] = [m for m in warnings[name] if not m.startswith("no LO drive")]
+            if not warnings[name]:
+                del warnings[name]
+
+
 class Circuit:
     def __init__(self, name: str = ""):
         self.name = name
@@ -154,10 +165,47 @@ class Circuit:
         for k, v in kw.items():
             setattr(st, k, v)
         self.symbols()  # validates uniqueness
+        plls = self.resolve()
         if st.coherent or (st.coherent is None and any(b.needs_coherent for b in self.blocks.values())):
             from .coherent import simulate_coherent
-            return simulate_coherent(self, st)
+            res = simulate_coherent(self, st)
+        else:
+            res = self._simulate_power(st)
+        for name, pll in plls.items():
+            if pll.warnings:
+                res.warnings[name] = list(pll.warnings) + res.warnings.get(name, [])
+        res.plls = plls
+        return res
 
+    def resolve(self) -> dict:
+        """Put every VCO where its phase-locked loop locks (hetsim.pll); returns {VCO name: PLL}.
+        simulate() does this first, so it only needs calling to look at a loop without solving the circuit."""
+        if not any(b.kind == "vco" for b in self.blocks.values()):
+            return {}
+        from .pll import resolve
+        return resolve(self)
+
+    def pll(self, vco: str | None = None):
+        """The loop around a VCO (the only one, when no name is given), solved for the present settings."""
+        plls = self.resolve()
+        if vco is None and len(plls) == 1:
+            return next(iter(plls.values()))
+        if vco not in plls:
+            raise KeyError(f"no phase-locked loop around {vco!r}; loops: {sorted(plls) or 'none'}")
+        return plls[vco]
+
+    def grid_freqs(self) -> list[float]:
+        """Frequencies the time-domain grid must hold: every tone made (source tones, VCOs where they lock),
+        ADC sample rates, and the outputs of dividers as of the last solve."""
+        out = []
+        for b in self.blocks.values():
+            out += [t.freq for t in getattr(b, "tones", [])]
+            for extra in (getattr(b, "sample_rate", None), getattr(b, "f_out", None)):
+                if extra:
+                    out.append(extra)
+        return out
+
+    def _simulate_power(self, st: Settings) -> "Result":
         warnings: dict[str, list[str]] = {}
 
         def make_ctx(name):
@@ -194,6 +242,7 @@ class Circuit:
         if not converged:
             warnings.setdefault("<solver>", []).append(
                 f"did not converge in {st.max_iter} iterations (feedback loop with gain?)")
+        settle_warnings(self, warnings, lambda port: len(incident[port]) > 0)
         return Result(self, incident, outgoing, it, converged, warnings, st)
 
 
@@ -213,6 +262,7 @@ class Result:
         self.converged = converged
         self.warnings = warnings
         self.settings = settings
+        self.plls: dict = {}   # {VCO name: hetsim.pll.PLL} for the loops in the circuit
 
     def __getitem__(self, ref) -> Spectrum:
         return self._out[self.circuit.port(ref, "out")]

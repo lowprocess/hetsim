@@ -10,6 +10,11 @@ A tone also carries its phase: the wave is cos(2*pi*f*t + phase). The power solv
 
 Signals are real, so frequencies are kept positive: a product computed as
 negative is flipped (vector negated). Products at DC are dropped.
+
+Coefficients are whole numbers. A frequency divider makes fractions of a symbol,
+so the symbol itself carries the denominator: 'VCO/8' is one eighth of VCO, and
+3 * 'VCO/8' reads '3*VCO/8'. vec_comb() keeps such symbols in lowest terms, so
+8 * 'VCO/8' is 'VCO' again and the same product always has the same vector.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
@@ -63,7 +69,34 @@ def vec_comb(a: Vec, ka: int, b: Vec, kb: int) -> Vec:
         d[s] = d.get(s, 0) + ka * c
     for s, c in b:
         d[s] = d.get(s, 0) + kb * c
+    for s in d:
+        if "/" in s:
+            d = _lowest_terms({s: Fraction(c) for s, c in d.items()})
+            break
     return tuple(sorted((s, c) for s, c in d.items() if c))
+
+
+def sym_split(symbol: str) -> tuple[str, int]:
+    """'VCO/8' -> ('VCO', 8); a plain symbol -> (symbol, 1)."""
+    base, sep, q = symbol.rpartition("/")
+    return (base, int(q)) if sep and q.isdigit() and int(q) > 0 else (symbol, 1)
+
+
+def _lowest_terms(d: dict) -> dict:
+    """{symbol: Fraction} -> {symbol: int}, one entry per base symbol, the denominator in its name."""
+    acc: dict[str, Fraction] = {}
+    for s, c in d.items():
+        base, q = sym_split(s)
+        acc[base] = acc.get(base, 0) + Fraction(c) / q
+    return {(base if fr.denominator == 1 else f"{base}/{fr.denominator}"): fr.numerator
+            for base, fr in acc.items() if fr}
+
+
+def vec_scale(a: Vec, ratio) -> Vec:
+    """ratio * a for a whole or fractional ratio (a divider is 1/N): 'VCO' * 1/8 -> 'VCO/8'."""
+    ratio = Fraction(ratio)
+    d = _lowest_terms({s: c * ratio for s, c in a})
+    return tuple(sorted(d.items()))
 
 
 def vec_neg(a: Vec) -> Vec:

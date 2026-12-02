@@ -40,6 +40,35 @@ def parse_db(x) -> float:
     return float(m.group(1))
 
 
+_SI_RE = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([fpnuµmkKMG]?)\s*"
+                    r"(?:F|H|A|V|s|Ω|ohms?|R)?\s*$")
+_SI_SCALE = {"": 1.0, "f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3,
+             "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
+
+
+def parse_si(x) -> float:
+    """Parse a component value: number, or string like '4.7nF', '1.2k', '330 ohm', '100p'."""
+    if x is None:
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    m = _SI_RE.match(str(x))
+    if not m:
+        raise ValueError(f"cannot parse value {x!r}")
+    return float(m.group(1)) * _SI_SCALE[m.group(2)]
+
+
+def fmt_si(v: float, unit: str = "", digits: int = 4) -> str:
+    """Engineering-format a value: 4.7e-9, 'F' -> '4.7 nF'."""
+    if v == 0 or not math.isfinite(v):
+        return f"{v:g} {unit}".strip()
+    for scale, pre in ((1e9, "G"), (1e6, "M"), (1e3, "k"), (1.0, ""), (1e-3, "m"), (1e-6, "µ"),
+                       (1e-9, "n"), (1e-12, "p"), (1e-15, "f")):
+        if abs(v) >= scale:
+            return f"{v / scale:.{digits}g} {pre}{unit}".strip()
+    return f"{v:.{digits}g} {unit}".strip()
+
+
 def dbm_to_mw(p_dbm: float) -> float:
     return 10.0 ** (p_dbm / 10.0)
 

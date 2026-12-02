@@ -1,0 +1,31 @@
+# A fixed LO from a clean 100 MHz reference without a loop: a comb generator makes every harmonic, a
+# bandpass picks the tenth (1 GHz), and a doubler takes it to 2 GHz for an S-band down-converter.
+# Multiplying by 20 raises the reference's phase noise and spurs by 20 log(20) = 26 dB.
+#   python -m hetsim run examples/comb_multiplier_lo.yaml -p comb.out            # the comb
+#   python -m hetsim run examples/comb_multiplier_lo.yaml -p x2.out --min-dbm -100
+#   python -m hetsim run examples/comb_multiplier_lo.yaml -p iff.out --sort power --limit 8
+name: comb and multiplier LO
+blocks:
+  ref:
+    type: source
+    tones:
+      - {name: REF, freq: 100MHz, power: 10, phase_noise: [[1kHz, -140], [10kHz, -155], [1MHz, -165]]}
+  comb:  {type: comb, max_harmonic: 20, power_dbm: -5, pulse_width_ps: 70}    # first null of the lines at 14 GHz
+  pick:  {type: filter, response: bandpass, family: cheby1, order: 4, f0: 1GHz, bw: 40MHz, max_rejection_db: 80}
+  amp:   {type: amplifier, gain_db: 28}
+  x2:    {type: multiplier, n: 2, conversion_loss_db: 11, rejection_db: 25}
+  clean: {type: filter, response: bandpass, family: butter, order: 3, f0: 2GHz, bw: 200MHz}
+  ant:
+    type: source
+    tones:
+      - {name: RF, freq: 2.14GHz, power: -60}
+  mix:   {type: mixer, conversion_loss_db: 7, lo_rf_isolation_db: 30, lo_if_isolation_db: 30}
+  iff:   {type: filter, response: lowpass, family: butter, order: 5, fc: 300MHz}
+chain: [ant, mix, iff]
+wires:
+  - [ref.out, comb.in]
+  - [comb.out, pick.in]
+  - [pick.out, amp.in]
+  - [amp.out, x2.in]
+  - [x2.out, clean.in]
+  - [clean.out, mix.lo]

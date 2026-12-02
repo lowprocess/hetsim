@@ -1,4 +1,5 @@
-"""Noise figure, VSWR and the receiver budget for the circuit as the sliders have it: tables and charts."""
+"""Noise figure, VSWR, the receiver budget and phase-locked loops for the circuit as the sliders have it: tables
+and charts."""
 from __future__ import annotations
 
 import math
@@ -60,12 +61,14 @@ class LinePlot(QWidget):
             return
         xs = c["x"]
         y0, y1 = rng
-        x0, x1 = min(xs), max(xs)
+        log = bool(c.get("x_log"))            # a logarithmic axis for offsets and loop frequencies
+        T = math.log10 if log else (lambda v: v)
+        x0, x1 = min(map(T, xs)), max(map(T, xs))
         if x1 <= x0:
             x1 = x0 + 1
         pl, pr, pt, pb = 58, 16, 34, 36
         pw, ph = max(w - pl - pr, 1), max(h - pt - pb, 1)
-        X = lambda v: pl + (v - x0) / (x1 - x0) * pw  # noqa: E731
+        X = lambda v: pl + (T(v) - x0) / (x1 - x0) * pw  # noqa: E731
         Y = lambda v: pt + (y1 - v) / (y1 - y0) * ph  # noqa: E731
         self.geom = (X, pl, pt, ph, pw)
         qp.setPen(theme.c("text-primary"))
@@ -87,13 +90,24 @@ class LinePlot(QWidget):
             qp.drawText(QRectF(0, Y(v) - 8, pl - 6, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, _num(v))
             v += step
         hz = c["x_unit"] == "Hz"
-        us, uu = unit_for(x1) if hz else (1, "")
-        step = nice_step(x1 - x0, pw / 90)
-        v = math.ceil(x0 / step) * step
-        while v <= x1 + 1e-9 * max(abs(x1), 1):
-            qp.setPen(theme.c("text-muted"))
-            qp.drawText(QRectF(X(v) - 40, h - pb + 4, 80, 14), Qt.AlignmentFlag.AlignHCenter, _num(v / us))
-            v += step
+        us, uu = unit_for(x1) if hz and not log else (1, "")
+        if log:      # a tick and a grid line at each decade, labelled in full
+            for d in range(math.ceil(x0 - 1e-9), math.floor(x1 + 1e-9) + 1):
+                gx = pl + (d - x0) / (x1 - x0) * pw
+                qp.setPen(QPen(theme.c("grid"), 1))
+                qp.drawLine(QPointF(gx, pt), QPointF(gx, pt + ph))
+                qp.setPen(theme.c("text-muted"))
+                last = gx > w - pr - 24      # the last decade's label stays on the widget
+                qp.drawText(QRectF(w - 82, h - pb + 4, 80, 14) if last else QRectF(gx - 40, h - pb + 4, 80, 14),
+                            Qt.AlignmentFlag.AlignRight if last else Qt.AlignmentFlag.AlignHCenter,
+                            fmt_f(10.0 ** d, 3) if hz else _num(10.0 ** d))
+        else:
+            step = nice_step(x1 - x0, pw / 90)
+            v = math.ceil(x0 / step) * step
+            while v <= x1 + 1e-9 * max(abs(x1), 1):
+                qp.setPen(theme.c("text-muted"))
+                qp.drawText(QRectF(X(v) - 40, h - pb + 4, 80, 14), Qt.AlignmentFlag.AlignHCenter, _num(v / us))
+                v += step
         qp.setPen(theme.c("text-secondary"))
         qp.drawText(QRectF(pl, h - 18, pw, 14), Qt.AlignmentFlag.AlignHCenter, f"{c['x_label']} ({uu})" if uu else c["x_label"])
         qp.save()
@@ -153,7 +167,7 @@ class LinePlot(QWidget):
 class AnalysisDialog(QDialog):
     def __init__(self, model, edits: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Noise figure, VSWR and receiver budget")
+        self.setWindowTitle("Noise figure, VSWR, receiver budget and phase-locked loops")
         self.resize(860, 760)
         self.model, self.edits = model, edits
         self.opts = options(model)
@@ -190,12 +204,19 @@ class AnalysisDialog(QDialog):
         self.runs = QSpinBox(minimum=2, maximum=100000, value=200)
         self.specs = QLineEdit()
         self.specs.setPlaceholderText("limits for the yield, e.g. nf_db<=4, sfdr_db>=80")
+        self.vco = QComboBox()
+        self.vco.addItems(self.opts.get("vcos", []))
+        self.vco.setToolTip("The loop to analyse, by its VCO")
+        self.start = QLineEdit()
+        self.start.setPlaceholderText("lock transient starts from, e.g. 100MHz (empty: free-running, or one divider step away)")
+        form.addRow("PLL", _row(self.vco, self.start))
         n = len(self.opts["tolerances"])
         form.addRow("Tolerances", _row(QLabel(f"{n} in the netlist; runs"), self.runs, self.specs))
         buttons = QHBoxLayout()
         for text, fn in (("Noise figure", self.run_noise), ("VSWR at every wire", self.run_wires),
                          ("VSWR sweep", self.run_match), ("Receiver budget", self.run_budget),
-                         ("Vary parameter", self.run_vary), ("Monte Carlo", self.run_tolerance)):
+                         ("Vary parameter", self.run_vary), ("Monte Carlo", self.run_tolerance),
+                         ("PLL loop", self.run_pll)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             buttons.addWidget(b)
@@ -279,6 +300,9 @@ class AnalysisDialog(QDialog):
     def run_vary(self):
         self._run("vary", param=self.vary.currentText(), points=self.v_points.value(), **self._budget_args(),
                   **{"from": self.v_from.text(), "to": self.v_to.text()})
+
+    def run_pll(self):
+        self._run("pll", vco=self.vco.currentText(), start=self.start.text().strip())
 
     def run_tolerance(self):
         specs = [s.strip() for s in self.specs.text().split(",") if s.strip()]

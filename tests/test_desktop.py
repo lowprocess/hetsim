@@ -370,3 +370,72 @@ def test_analysis_dialog(win, app):
     win.open_analysis()
     assert win.analysis.isVisible() and win.analysis.source.count() == 2
     win.analysis.close()
+
+
+# ---------------------------------------------------------------- phase-locked loops
+SYNTH = Path(__file__).parent.parent / "examples" / "pll_synthesiser.yaml"
+
+
+def test_feedback_layout_and_route():
+    blocks = [{"name": "ref", "ports": ["out", "sweep"]}, {"name": "pd", "ports": ["ref", "fb", "out"]},
+              {"name": "lf", "ports": ["in", "out"]}, {"name": "vco", "ports": ["tune", "out"]},
+              {"name": "spl", "ports": ["sum", "a", "b"]}, {"name": "div", "ports": ["in", "out"]},
+              {"name": "load", "ports": ["in"]}]
+    wires = [["ref.out", "pd.ref"], ["pd.out", "lf.in"], ["lf.out", "vco.tune"], ["vco.out", "spl.sum"],
+             ["spl.a", "load.in"], ["spl.b", "div.in"], ["div.out", "pd.fb"]]
+    pos = auto_layout(blocks, wires)
+    assert [pos[n][0] for n in ("ref", "pd", "lf", "vco", "spl", "load")] == [0, 150, 300, 450, 600, 750]   # the loop, in order
+    assert pos["div"] == (300, 130)                              # the feedback divider under it, after the detector
+    # as a receiver's LO, the loop sits above, the mixer after its last block, and the divider above the loop
+    rx = [{"name": "ant", "ports": ["out", "sweep"]}, {"name": "mix", "ports": ["rf", "lo", "if"]}]
+    pos = auto_layout([b for b in blocks if b["name"] != "load"] + rx,
+                      [w for w in wires if "load" not in w[1]] + [["spl.a", "mix.lo"], ["ant.out", "mix.rf"]])
+    assert pos["spl"] == (600, -130) and pos["mix"] == (750, 0) and pos["ant"] == (0, 0)
+    assert pos["div"] == (300, -260)
+    # an output feeding an input to its left goes round by the gap between the rows, not back through the blocks
+    pts = route((664, 32, 1, 0), (300, 154, -1, 0))
+    assert pts[1] == (676, 32) and pts[2][0] == 676 and pts[3][0] == 288 and pts[2][1] == pts[3][1]
+    assert 32 + 24 < pts[2][1] < 154 - 24
+
+
+def test_pll_blocks_in_the_schematic(app):
+    from hetsim.desktop.schematic import details, symbol
+    m = ViewerModel.from_file(SYNTH)
+    info = m.info()
+    by = {b["name"]: b for b in info["schematic"]["blocks"]}
+    g = info["groups"]
+    assert details(by["vco"], g) == ["f0 108 MHz · 5 MHz/V", "96–122 MHz · 10 dBm"]
+    assert details(by["pfd"], g) == ["pump 1 mA", "leak 2 nA · floor -218 dBc/Hz"]
+    assert details(by["lf"], g) == ["order 3", "5 kHz · margin 50 °"]
+    assert details(by["ndiv"], g) == ["÷ 1107", "0 dBm"]
+    assert symbol("divider", 1107)[2] == "÷ 1107" and symbol("multiplier", 2)[2] == "× 2"
+    assert symbol("phase_detector", "pfd")[2] == "PFD" and symbol("phase_detector", "mixer")[2] == "φ ×"
+    for kind in ("vco", "loop_filter", "comb"):
+        assert symbol(kind)[2] is None and not symbol(kind)[1].isEmpty()       # drawn, not lettered
+
+
+def test_pll_window_and_analysis_dialog(app, tmp_path):
+    from hetsim.desktop.analysis import AnalysisDialog
+    from hetsim.desktop.app import MainWindow
+    m = ViewerModel.from_file(SYNTH)
+    m.sweep_workers = 1
+    w = MainWindow(m, sync=True, settings=_settings(tmp_path))
+    w.resize(1400, 900)
+    w.show()
+    app.processEvents()
+    try:
+        w.grab()                                                   # the loop's symbols and feedback wires paint
+        assert "locked at 110.7 MHz" in w.msgs.text()              # the loop's line under the plots
+        d = AnalysisDialog(w.model, w.panel.collect(), w)
+        assert d.vco.count() == 1 and d.vco.currentText() == "vco"
+        d.start.setText("98.7MHz")
+        d.run_pll()
+        assert "locked at 110.7 MHz" in d.out.toPlainText() and d.pick.count() == 6
+        assert d.plot.chart["id"] == "lock"
+        d.grab()
+        d.pick.setCurrentIndex(5)
+        assert d.plot.chart["id"] == "pn" and d.plot.chart["x_log"]
+        d.grab()                                                   # the logarithmic axis paints
+        d.close()
+    finally:
+        _dispose(w, app)

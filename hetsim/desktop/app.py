@@ -318,8 +318,8 @@ class MainWindow(QMainWindow):
         act("&Quit", QKeySequence.StandardKey.Quit, self.close)
         self._refresh_recent()
         tools = self.menuBar().addMenu("&Analysis")
-        a = QAction("&Noise figure, VSWR and budget…", self)
-        a.setStatusTip("Noise figure, port match, receiver budget, parameter sweeps and Monte Carlo")
+        a = QAction("&Noise figure, VSWR, budget and PLL…", self)
+        a.setStatusTip("Noise figure, port match, receiver budget, parameter sweeps, Monte Carlo and phase-locked loops")
         a.triggered.connect(self.open_analysis)
         tools.addAction(a)
 
@@ -426,6 +426,7 @@ class MainWindow(QMainWindow):
         self.swbar.setVisible(bool(d.get("sweep")))
         self.pn_act.setVisible(bool(d.get("has_pn")))
         msgs = [("warn", w) for w in (d.get("warnings") or "").split("\n") if w]
+        msgs += [("", t) for t in d.get("notes") or []]      # locked loops, in a line each
         if d.get("sweep") and d["sweep"].get("note"):
             msgs.append(("", d["sweep"]["note"]))
         res = d.get("resolution") or self.vs.resolution

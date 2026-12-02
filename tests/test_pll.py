@@ -1,0 +1,641 @@
+"""VCO, phase detector, loop filter, divider, multiplier and comb generator; phase-locked loops."""
+import math
+from fractions import Fraction
+
+import numpy as np
+import pytest
+from scipy import signal
+from scipy.special import jv
+
+from hetsim import (PLL, VCO, Circuit, CombGenerator, Divider, Load, LoopFilter, Mixer, Multiplier, PhaseDetector,
+                    Settings, Source, Splitter, from_dict, phase_noise_skirts, to_dict)
+from hetsim import analysis
+from hetsim.blocks.pll import Z0, design_time_constants, ladder_zpk
+from hetsim.spectrum import parse_label, vec, vec_comb, vec_label, vec_scale
+
+REF_PN = [[100, -120], [1e3, -140], [1e4, -150], [1e6, -155]]
+VCO_PN = [[1e3, -70], [1e4, -95], [1e5, -118], [1e6, -140], [1e7, -155]]
+
+
+def synth(n=1107, lf=None, pd=None, vco=None, noise=True):
+    """10 MHz reference / 100 -> charge pump -> loop filter -> VCO -> / N: locks at N * 100 kHz."""
+    c = Circuit("synth")
+    c.add("ref", Source(tones=[{"name": "REF", "freq": "10MHz", "power": 0, "phase_noise": REF_PN if noise else None}]))
+    c.add("rdiv", Divider(n=100))
+    c.add("pd", pd or PhaseDetector(icp_ma=1, leakage_na=10))
+    c.add("lf", lf or LoopFilter(order=3, bw="5kHz", phase_margin_deg=50))
+    c.add("vco", vco or VCO(f0="108MHz", kvco="5MHz", fmin="98MHz", fmax="119MHz", power_dbm=10, name="LO",
+                            phase_noise=VCO_PN if noise else None))
+    c.add("spl", Splitter())
+    c.add("ndiv", Divider(n=n))
+    c.add("load", Load())
+    c.chain("ref", "rdiv", "pd", "lf", "vco", "spl")
+    c.connect("spl.a", "load")
+    c.connect("spl.b", "ndiv")
+    c.connect("ndiv", "pd.fb")
+    return c
+
+
+# ---------------------------------------------------------------- fractions of a symbol
+def test_fraction_of_a_symbol():
+    v = vec_scale(vec(VCO=1), Fraction(1, 8))
+    assert v == (("VCO/8", 1),) and vec_label(v) == "VCO/8"
+    assert vec_comb(v, 8, (), 0) == vec(VCO=1)                      # eight eighths are the whole
+    assert vec_comb(v, 2, (), 0) == (("VCO/4", 1),)                 # kept in lowest terms
+    assert vec_comb(v, 1, vec(VCO=1), 1) == (("VCO/8", 9),)
+    assert vec_label(vec_comb(v, 3, vec(RF=1), -1)) == "3*VCO/8 - RF"
+    assert parse_label("3*VCO/8 - RF") == vec_comb(v, 3, vec(RF=1), -1)
+    assert vec_scale(vec(LO=1, RF=-1), Fraction(1, 4)) == (("LO/4", 1), ("RF/4", -1))
+    assert vec_scale(vec_scale(vec(LO=3), Fraction(1, 6)), 2) == vec(LO=1)
+
+
+# ---------------------------------------------------------------- divider, multiplier, comb
+def chain(block, tones=None, **src):
+    c = Circuit()
+    c.add("src", Source(tones=tones) if tones else Source(**src))
+    c.add("x", block)
+    c.add("load", Load())
+    c.chain("src", "x", "load")
+    return c
+
+
+def test_divider_output_and_harmonics():
+    r = chain(Divider(n=4, power_dbm=-3, max_harmonic=5), freq="100MHz", power=0, name="CLK").simulate()
+    out = r["x.out"]
+    assert [t.label for t in out] == ["CLK/4", "3*CLK/4", "5*CLK/4"]          # 50 % duty: odd harmonics only
+    assert out.get("CLK/4").freq == pytest.approx(25e6)
+    assert out.power("CLK/4") == pytest.approx(-3)
+    assert out.power("3*CLK/4") == pytest.approx(-3 - 20 * math.log10(3))    # a square wave's 1/k
+    assert out.power("5*CLK/4") == pytest.approx(-3 - 20 * math.log10(5))
+    # 25 % duty brings the even harmonics: |sin(pi k d)| / (k sin(pi d))
+    out = chain(Divider(n=4, duty=0.25, max_harmonic=2), freq="100MHz", power=0, name="CLK").simulate()["x.out"]
+    assert out.power("CLK/2") == pytest.approx(20 * math.log10(1 / (2 * math.sin(math.pi / 4))))
+
+
+def test_divider_lowers_fm_sidebands_by_20_log_n():
+    c = Circuit()
+    c.add("mod", Source(freq="100kHz", power=-30, name="M"))       # 10 mV peak: index 0.02 at 200 kHz/V
+    c.add("vco", VCO(f0="100MHz", kvco="200kHz", name="C"))
+    c.add("x", Divider(n=10, max_harmonic=1))
+    c.add("load", Load())
+    c.chain("mod", "vco", "x", "load")
+    r = c.simulate()
+    dbc = 20 * math.log10(jv(1, 0.02))
+    assert r["vco.out"].power("C + M") == pytest.approx(dbc, abs=1e-3)
+    out = r["x.out"]
+    assert out.get("C/10").freq == pytest.approx(10e6)
+    for label, f in (("C/10 - M", 9.9e6), ("C/10 + M", 10.1e6)):               # same offset, 20 dB lower
+        assert out.get(label).freq == pytest.approx(f)
+        assert out.power(label) - out.power("C/10") == pytest.approx(dbc - 20, abs=1e-3)
+    sp = c.simulate_td().spectrum("x.out")
+    assert sp.power_at(10.1e6) == pytest.approx(dbc - 20, abs=0.02)
+
+
+def test_lone_sideband_is_half_phase_modulation():
+    """A single-sideband spur is half AM, which a divider or multiplier removes: the phase half comes out
+    on both sides, 6 dB down. The time-domain solver, which limits for real, agrees."""
+    tones = [{"name": "C", "freq": "100MHz", "power": 0}, {"name": "S", "freq": "100.5MHz", "power": -50}]
+    c = chain(Multiplier(n=3, conversion_loss_db=10), tones)
+    out = c.simulate()["x.out"]
+    want = -10 - 50 + 20 * math.log10(3) - 6.02
+    assert out.power("3*C") == pytest.approx(-10)
+    assert out.power("2*C + S") == pytest.approx(want, abs=0.01)
+    assert out.power("4*C - S") == pytest.approx(want, abs=0.01)
+    sp = c.simulate_td(resolution="500kHz").spectrum("x.out")
+    assert sp.power_at(300.5e6) == pytest.approx(want, abs=0.05)
+    assert sp.power_at(299.5e6) == pytest.approx(want, abs=0.05)
+
+
+def test_multiplier_levels():
+    out = chain(Multiplier(n=2, conversion_loss_db=11), freq="1GHz", power=7, name="LO").simulate()["x.out"]
+    assert [t.label for t in out] == ["2*LO"] and out.power("2*LO") == pytest.approx(-4)
+    out = chain(Multiplier(n=3, power_dbm=5, rejection_db=25), freq="1GHz", power=7, name="LO").simulate()["x.out"]
+    assert out.power("3*LO") == pytest.approx(5)
+    assert [round(out.power(f"{k}*LO" if k > 1 else "LO"), 6) for k in (1, 2, 4, 5, 6)] == [-20] * 5
+
+
+def test_multiplied_lo_drives_a_mixer():
+    c = Circuit()
+    c.add("ant", Source(freq="2.1GHz", power=-40, name="RF"))
+    c.add("osc", Source(freq="1GHz", power=7, name="LO"))
+    c.add("x2", Multiplier(n=2, conversion_loss_db=0))
+    c.add("mix", Mixer(conversion_loss_db=6))
+    c.add("load", Load())
+    c.chain("ant", "mix", "load")
+    c.chain("osc", "x2")
+    c.connect("x2", "mix.lo")
+    out = c.simulate()["mix.if"]
+    assert out.get("RF - 2*LO").freq == pytest.approx(100e6)
+    assert out.power("RF - 2*LO") == pytest.approx(-46)
+
+
+def test_comb_lines():
+    c = chain(CombGenerator(max_harmonic=12, power_dbm=-10, slope_db=1.5), freq="100MHz", power=10, name="X")
+    out = c.simulate()["x.out"]
+    assert len(out) == 12
+    assert out.power("X") == pytest.approx(-10) and out.power("7*X") == pytest.approx(-10 - 6 * 1.5)
+    # a 1 ns pulse: sin(x)/x envelope with its null at 1 GHz, the tenth line
+    c = chain(CombGenerator(max_harmonic=12, power_dbm=-10, pulse_width_ps=1000), freq="100MHz", power=10, name="X")
+    out = c.simulate()["x.out"]
+    assert "10*X" not in out
+    assert out.power("5*X") == pytest.approx(-10 + 20 * math.log10(np.sinc(0.5) / np.sinc(0.1)))
+    sp = c.simulate_td().spectrum("x.out")
+    for k in (1, 5, 9, 12):
+        assert sp.power_at(k * 100e6) == pytest.approx(out.power(f"{k}*X" if k > 1 else "X"), abs=0.02)
+
+
+def test_divider_time_domain_matches():
+    c = chain(Divider(n=4, power_dbm=-3, max_harmonic=5), freq="100MHz", power=0, name="CLK")
+    r = c.simulate_td()
+    assert r.plan.resolution == pytest.approx(25e6)          # the grid takes the divider's output in
+    sp = r.spectrum("x.out")
+    assert sp.power_at(25e6) == pytest.approx(-3, abs=0.01)
+    assert sp.power_at(75e6) == pytest.approx(-3 - 9.54, abs=0.01)
+    assert sp.power_at(50e6) < -200
+
+
+def test_fractional_divide_ratio():
+    out = chain(Divider(n=2.5, max_harmonic=1), freq="100MHz", power=0, name="C").simulate()["x.out"]
+    assert out.get("2*C/5").freq == pytest.approx(40e6)
+
+
+# ---------------------------------------------------------------- VCO alone
+def test_free_running_vco_and_fm():
+    c = Circuit()
+    c.add("mod", Source(freq="1MHz", power=-10, name="M"))       # -10 dBm is 0.1 V peak across 50 ohm
+    c.add("vco", VCO(f0="100MHz", kvco="1MHz", power_dbm=0, name="C"))
+    c.add("load", Load())
+    c.chain("mod", "vco", "load")
+    r = c.simulate()
+    assert not r.plls                                              # nothing behind the tune port but a source
+    out = r["vco.out"]
+    beta = 0.1 * 1e6 / 1e6                                         # volts * Hz/V / modulating frequency
+    assert out.power("C") == pytest.approx(20 * math.log10(jv(0, beta)), abs=1e-6)
+    for n, label in ((1, "C + M"), (1, "C - M"), (2, "C + 2*M"), (3, "C - 3*M")):
+        assert out.power(label) == pytest.approx(20 * math.log10(jv(n, beta)), abs=1e-6)
+    sp = c.simulate_td().spectrum("vco.out")
+    for f, n in ((100e6, 0), (101e6, 1), (98e6, 2), (103e6, 3)):
+        assert sp.power_at(f) == pytest.approx(20 * math.log10(jv(n, beta)), abs=0.01)
+
+
+def test_vco_harmonics_and_symbol():
+    c = Circuit()
+    c.add("osc", VCO(f0="1GHz", power_dbm=3, harmonics_dbc=[-20, -30]))
+    c.add("load", Load())
+    c.chain("osc", "load")
+    out = c.simulate()["osc.out"]
+    assert c.symbols() == {"osc": 1e9}
+    assert out.power("osc") == pytest.approx(3) and out.power("3*osc") == pytest.approx(-27)
+
+
+# ---------------------------------------------------------------- loop filter
+def test_second_order_design_is_the_textbook_one():
+    for pm in (35.0, 50.0, 65.0):
+        x2, (x1,) = design_time_constants(2, pm)
+        phi = math.radians(pm)
+        assert x1 == pytest.approx(1 / math.cos(phi) - math.tan(phi), rel=1e-9)   # T1 = (sec - tan) / wc
+        assert x2 == pytest.approx(1 / x1, rel=1e-9)                              # T2 = 1 / (wc^2 T1)
+
+
+@pytest.mark.parametrize("order", [1, 2, 3, 4])
+@pytest.mark.parametrize("ratio", [1.0, 0.4])
+def test_designed_filter_gives_the_loop_asked_for(order, ratio):
+    c = synth(lf=LoopFilter(order=order, bw="7kHz", phase_margin_deg=55, pole_ratio=ratio))
+    p = c.pll("vco")
+    assert p.locked
+    assert p.bandwidth == pytest.approx(7e3, rel=1e-6)
+    assert p.phase_margin == pytest.approx(55, abs=1e-4)
+    # the phase peaks at the crossover: either side has less margin
+    for f in (0.8 * p.bandwidth, 1.25 * p.bandwidth):
+        assert np.degrees(np.angle(p.open_loop(f)[0])) + 180 < 55 + 1e-6 or order == 1
+
+
+def test_designed_filter_follows_the_loop_gain():
+    a, b = synth(n=1000).pll("vco"), synth(n=1180).pll("vco")
+    assert a.bandwidth == pytest.approx(5e3, rel=1e-6) and b.bandwidth == pytest.approx(5e3, rel=1e-6)
+    assert b.zpk[2] / a.zpk[2] == pytest.approx(1180 / 1000)      # more filter gain for the larger N
+
+
+def test_ladder_transimpedance_against_the_circuit():
+    parts = dict(c1=1e-9, r2=10e3, c2=10e-9, r3=5e3, c3=100e-12, r4=5e3, c4=47e-12)
+
+    def direct(order, s):
+        y1 = s * parts["c2"] / (1 + s * parts["r2"] * parts["c2"]) + (s * parts["c1"] if order >= 2 else 0)
+        m = np.array([[1, 0], [y1, 1]], complex)
+        for r, cap in (("r3", "c3"), ("r4", "c4"))[:max(order - 2, 0)]:
+            m = m @ np.array([[1, parts[r]], [0, 1]]) @ np.array([[1, 0], [s * parts[cap], 1]])
+        return 1 / m[1, 0]
+
+    for order in (1, 2, 3, 4):
+        z, p, k = ladder_zpk(order, parts)
+        assert np.count_nonzero(p == 0) == 1 and len(p) == order
+        for f in (1e2, 1e4, 1e6):
+            s = 2j * math.pi * f
+            assert k * np.prod(s - z) / np.prod(s - p) == pytest.approx(direct(order, s), rel=1e-9)
+
+
+def test_components_realise_the_design():
+    """An order-2 design's passive network, entered as components, is the same filter."""
+    designed = synth(lf=LoopFilter(order=2, bw="5kHz", phase_margin_deg=50))
+    parts = designed["lf"].components() if designed.pll("vco") else None
+    assert set(parts) == {"c1", "c2", "r2"}
+    built = synth(lf=LoopFilter(order=2, **parts)).pll("vco")
+    assert built.bandwidth == pytest.approx(5e3, rel=1e-6) and built.phase_margin == pytest.approx(50, abs=1e-4)
+    # a real filter doesn't follow the loop gain: twice the pump current widens the loop
+    wider = synth(lf=LoopFilter(order=2, **parts), pd=PhaseDetector(icp_ma=2)).pll("vco")
+    assert wider.bandwidth > 1.3 * built.bandwidth and wider.phase_margin < built.phase_margin
+
+
+def test_component_values_take_units():
+    lf = LoopFilter(order=3, c1="1nF", r2="10k", c2="10n", r3="5kΩ", c3="100pF")
+    assert lf.parts == pytest.approx({"c1": 1e-9, "r2": 1e4, "c2": 1e-8, "r3": 5e3, "c3": 1e-10})
+    with pytest.raises(ValueError, match="needs bw"):
+        LoopFilter(order=3, c1="1nF", r2="10k", c2="10n")
+
+
+def test_designed_filter_outside_a_loop_says_so():
+    c = chain(LoopFilter(order=2, bw="5kHz"), freq="100kHz", power=-20)
+    r = c.simulate()
+    assert len(r["x.out"]) == 0 and "only mean something inside a phase-locked loop" in r.warning_text()
+
+
+# ---------------------------------------------------------------- the loop
+def test_loop_locks_at_n_times_the_comparison_frequency():
+    c = synth(n=1107)
+    r = c.simulate()
+    p = r.plls["vco"]
+    assert isinstance(p, PLL) and p.locked and not r.warnings
+    assert (p.f_pd, p.n, p.r) == pytest.approx((100e3, 1107, 100))
+    assert p.freq == pytest.approx(110.7e6) and c["vco"].tone.freq == pytest.approx(110.7e6)
+    assert p.vtune == pytest.approx((110.7e6 - 108e6) / 5e6)
+    assert (p.reference, p.ref_tone, p.detector, p.loop_filter) == ("ref", "REF", "pd", "lf")
+    out = r["spl.a"]
+    assert out.get("LO").freq == pytest.approx(110.7e6)
+    assert out.power("LO") == pytest.approx(10 - 3.01, abs=0.01)
+    fb = r.incident("pd.fb").strongest(1)[0]
+    assert fb.label == "LO/1107" and fb.freq == pytest.approx(100e3)
+    assert c.pll("vco").freq == p.freq and c.pll().freq == p.freq       # without a solve, and by default
+
+
+def test_divide_ratio_retunes():
+    assert synth(n=1000).simulate()["spl.a"].get("LO").freq == pytest.approx(100e6)
+    assert synth(n=1185).simulate()["spl.a"].get("LO").freq == pytest.approx(118.5e6)
+
+
+def test_out_of_range_does_not_lock():
+    c = synth(n=1300)                     # wants 130 MHz from a VCO that stops at 119
+    r = c.simulate()
+    p = r.plls["vco"]
+    assert not p.locked and p.target == pytest.approx(130e6) and p.freq == pytest.approx(119e6)
+    assert "outside the VCO's range" in r.warning_text() and "top" in r.warning_text()
+    assert r["spl.a"].get("LO").freq == pytest.approx(119e6)
+    assert len([t for t in r["spl.a"] if t.label != "LO"]) == 0      # no spurs claimed for a loop that isn't one
+
+
+def test_broken_loops_free_run_and_say_why():
+    c = synth()
+    c.disconnect("ndiv.out")
+    r = c.simulate()
+    assert not r.plls["vco"].locked and "pd.fb isn't connected" in r.warning_text()
+    assert r["spl.a"].get("LO").freq == pytest.approx(108e6)
+    c = synth()
+    c.disconnect("ref.out")
+    assert "rdiv.in isn't connected" in c.simulate().warning_text()
+    c.connect("ref", "rdiv")                                        # restored: locks again
+    assert c.simulate().plls["vco"].locked
+
+
+def test_reference_spur_level():
+    """Leakage i on the tuning line: the pump's pulses carry 2 i at each harmonic of the comparison frequency;
+    through the filter's transimpedance that is a voltage, and the VCO turns volts * kvco / f into the
+    modulation index. The spur is half of it."""
+    c = synth(noise=False, pd=PhaseDetector(icp_ma=1, leakage_na=50))
+    r = c.simulate()
+    p = r.plls["vco"]
+    ripple = r["lf.out"].get("REF/100")
+    z = abs(c["lf"].response(100e3)[0])
+    assert ripple.power_dbm == pytest.approx(10 * math.log10((2 * 50e-9 * z) ** 2 / (2 * Z0)) + 30, abs=1e-6)
+    beta = 2 * 50e-9 * z * 5e6 / 100e3 * abs(1 / (1 + p.open_loop(100e3)[0]))
+    want = 20 * math.log10(beta / 2)
+    assert p.spurs()[0] == pytest.approx((100e3, want), abs=1e-3)
+    out = r["vco.out"]
+    assert out.power("LO + REF/100") - out.power("LO") == pytest.approx(want, abs=0.01)
+    assert out.get("LO - REF/100").freq == pytest.approx(110.6e6)
+    sp = c.simulate_td(fmax="300MHz").spectrum("vco.out")
+    assert sp.power_at(110.8e6) - sp.power_at(110.7e6) == pytest.approx(want, abs=0.1)
+
+
+def test_higher_order_filters_lower_the_spurs():
+    """Same bandwidth and margin: each extra pole takes more off the ripple, most at the higher harmonics."""
+    def spurs(order):
+        c = synth(noise=False, pd=PhaseDetector(icp_ma=1, leakage_na=50), lf=LoopFilter(order=order, bw="5kHz"))
+        return [dbc for _, dbc in c.pll("vco").spurs()]
+    by_order = [spurs(o) for o in (1, 2, 3, 4)]
+    for a, b in zip(by_order, by_order[1:]):
+        assert all(y < x for x, y in zip(a, b))
+    assert by_order[0][0] - by_order[1][0] > 12 and by_order[1][2] - by_order[3][2] > 10
+
+
+def test_no_leakage_no_spurs():
+    r = synth(noise=False, pd=PhaseDetector(icp_ma=1)).simulate()
+    assert [t.label for t in r["vco.out"]] == ["LO"] and len(r["lf.out"]) == 0
+
+
+def test_loop_noise_shaping():
+    c = synth(pd=PhaseDetector(icp_ma=1, noise_floor_dbc_hz=-215))
+    p = c.pll("vco")
+    up = 20 * math.log10(110.7e6 / 10e6)
+    # well inside the loop the reference comes through, multiplied up; the VCO's own noise is removed
+    assert p.phase_noise(100, "reference") == pytest.approx(-120 + up, abs=0.1)
+    assert p.phase_noise(100, "detector") == pytest.approx(-215 + 50 + 20 * math.log10(1107), abs=0.1)
+    assert p.phase_noise(100, "vco") < -45 - 50      # free-running it would be near -45 there (its end slope)
+    # well outside it the VCO free-runs
+    for f in (1e5, 1e6, 1e7):
+        assert p.phase_noise(f) == pytest.approx(dict((a, b) for a, b in VCO_PN)[f], abs=0.2)
+    assert p.phase_noise(1e6, "reference") < -200
+    # the tone carries the total, so everything downstream sees it
+    tone = c["vco"].tone
+    assert tone.pn_dbc(1e4) == pytest.approx(p.phase_noise(1e4), abs=0.05)
+    deg, jitter = p.integrated_noise()
+    assert 0.05 < deg < 5 and jitter == pytest.approx(math.radians(deg) / (2 * math.pi * 110.7e6))
+    assert p.integrated_noise(1e5, 1e6)[0] < deg
+
+
+def test_narrow_loop_peaks_more_than_a_wide_margin():
+    low = synth(lf=LoopFilter(order=2, bw="5kHz", phase_margin_deg=25)).pll("vco")
+    good = synth(lf=LoopFilter(order=2, bw="5kHz", phase_margin_deg=65)).pll("vco")
+    peak = lambda p: max(abs(p.closed_loop(f)[0]) for f in np.geomspace(500, 50e3, 200))  # noqa: E731
+    assert peak(low) > 2 * peak(good) / 1.3 and peak(low) > 2.0
+    assert any("phase margin is only" in w for w in low.warnings) and not good.warnings
+
+
+def test_phase_noise_skirts_use_the_loop_profile():
+    c = synth()
+    c.simulate()
+    lo = next(s for s in phase_noise_skirts(c, "spl.a") if s.label == "LO")
+    p = c.pll("vco")
+    level = c.simulate()["spl.a"].power("LO")
+    assert lo.density(np.array([1e4]))[0] == pytest.approx(level + p.phase_noise(1e4), abs=0.1)
+    assert not c["vco"].hold and c["vco"].tone.freq == pytest.approx(110.7e6)      # put back as they were
+
+
+def test_skirts_through_worker_processes(monkeypatch):
+    c = synth()
+    serial = next(s for s in phase_noise_skirts(c, "spl.a") if s.label == "LO")
+    monkeypatch.setattr(analysis, "PARALLEL_MIN_S", 0.0)
+    par = next(s for s in phase_noise_skirts(c, "spl.a", workers=2) if s.label == "LO")
+    assert par.density() == pytest.approx(serial.density(), abs=1e-6)
+    assert par.offsets == pytest.approx(serial.offsets)
+
+
+def test_swept_reference_is_followed():
+    c = synth(noise=False)
+    c.replace("ref", Source(tones=[{"name": "REF", "band": ["9.9MHz", "10.1MHz"], "mode": "sweep", "power": 0,
+                                    "points": 5}]))
+    sw = c.simulate_sweep()
+    lo = next(s for s in sw.products("spl.a") if s.label == "LO")
+    assert lo.freqs == pytest.approx(np.linspace(9.9e6, 10.1e6, 5) * 11.07)
+
+
+def test_one_loop_as_anothers_reference():
+    c = Circuit()
+    c.add("xtal", Source(freq="10MHz", power=0, name="X"))
+    for i, n in ((1, 10), (2, 8)):
+        c.add(f"pd{i}", PhaseDetector())
+        c.add(f"lf{i}", LoopFilter(order=2, bw="50kHz" if i == 1 else "200kHz"))
+        c.add(f"vco{i}", VCO(f0="90MHz" if i == 1 else "700MHz", kvco="20MHz", name=f"V{i}"))
+        c.add(f"spl{i}", Splitter())
+        c.add(f"div{i}", Divider(n=n))
+        c.chain(f"pd{i}", f"lf{i}", f"vco{i}", f"spl{i}")
+        c.connect(f"spl{i}.b", f"div{i}")
+        c.connect(f"div{i}", f"pd{i}.fb")
+    c.connect("xtal", "pd1.ref")
+    c.connect("spl1.a", "pd2.ref")
+    c.add("load", Load())
+    c.connect("spl2.a", "load")
+    r = c.simulate()
+    assert r.plls["vco1"].freq == pytest.approx(100e6) and r.plls["vco2"].freq == pytest.approx(800e6)
+    assert r.plls["vco2"].reference == "vco1" and r["spl2.a"].get("V2").freq == pytest.approx(800e6)
+
+
+def test_netlist_round_trip():
+    c = synth()
+    d = to_dict(c)
+    assert d["blocks"]["lf"]["bw"] == "5kHz" and d["blocks"]["vco"]["phase_noise"][0] == [1000.0, -70.0]
+    c2, _ = from_dict(d)
+    assert to_dict(c2) == d
+    assert c2.simulate()["spl.a"].get("LO").freq == pytest.approx(110.7e6)
+
+
+def test_coherent_solver_agrees():
+    c = synth(noise=False)
+    a, b = c.simulate()["spl.a"], c.simulate(Settings(coherent=True))["spl.a"]
+    assert {t.label for t in a if t.power_dbm > -150} == {t.label for t in b if t.power_dbm > -150}
+    for t in a:
+        if t.power_dbm > -150:
+            assert b.power(t.vec) == pytest.approx(t.power_dbm, abs=0.01)
+
+
+def test_reflections_dont_upset_the_loop():
+    c = synth(noise=False)
+    c.replace("load", Load(vswr=2.0))
+    assert c.simulate()["spl.a"].power("LO") == pytest.approx(6.99, abs=0.01)
+    r = c.simulate_td(fmax="300MHz")
+    assert r.converged and r.spectrum("spl.a").power_at(110.7e6) == pytest.approx(6.99, abs=0.01)
+
+
+# ---------------------------------------------------------------- mixer-type detector
+def analog(lf=True, f0="99MHz"):
+    c = Circuit("analog")
+    c.add("ref", Source(freq="10MHz", power=0, name="REF"))
+    c.add("pd", PhaseDetector(mode="mixer", kd=0.3))
+    if lf:
+        c.add("lf", LoopFilter(order=2, bw="100kHz", phase_margin_deg=60))
+    c.add("vco", VCO(f0=f0, kvco="2MHz", power_dbm=5, name="LO"))
+    c.add("spl", Splitter())
+    c.add("div", Divider(n=10))
+    c.add("load", Load())
+    c.connect("ref", "pd.ref")
+    c.chain(*(["pd", "lf", "vco", "spl"] if lf else ["pd", "vco", "spl"]))
+    c.connect("spl.a", "load")
+    c.connect("spl.b", "div")
+    c.connect("div", "pd.fb")
+    return c
+
+
+def test_mixer_detector_loop():
+    c = analog()
+    r = c.simulate()
+    p = r.plls["vco"]
+    assert p.locked and p.mode == "mixer" and p.freq == pytest.approx(100e6)
+    assert p.bandwidth == pytest.approx(100e3, rel=1e-6) and p.phase_margin == pytest.approx(60, abs=1e-4)
+    # the detector's sum frequency, 2 x 10 MHz at kd volts, is the reference spur
+    ripple = r["pd.out"].strongest(1)[0]
+    assert ripple.freq == pytest.approx(20e6) and ripple.power_dbm == pytest.approx(10 * math.log10(0.3 ** 2 / 100) + 30)
+    f, dbc = p.spurs()[0]
+    assert f == pytest.approx(20e6)
+    out = r["vco.out"]
+    assert out.get("11*LO/10 + REF").freq == pytest.approx(120e6)      # LO + (LO/10 + REF), in lowest terms
+    assert out.power("11*LO/10 + REF") - out.power("LO") == pytest.approx(dbc, abs=0.01)
+    sp = c.simulate_td(fmax="300MHz").spectrum("vco.out")
+    assert sp.power_at(120e6) - sp.power_at(100e6) == pytest.approx(dbc, abs=0.1)
+
+
+def test_first_order_loop_holds_only_so_far():
+    near, far = analog(lf=False, f0="99.9MHz"), analog(lf=False, f0="99MHz")
+    assert near.pll("vco").locked
+    p = far.pll("vco")
+    assert not p.locked and "first-order loop holds only ±600 kHz" in p.reason and p.freq == pytest.approx(99e6)
+    r = far.simulate()
+    assert r.converged and [t.label for t in r["vco.out"]] == ["LO"]      # no beat-note fiction
+    tr = near.pll("vco").transient()
+    assert tr.locked and tr.freq[-1] == pytest.approx(100e6)
+    # it holds lock with a standing phase error: sin(e) = offset / hold range
+    assert math.sin(tr.phase_error[-1]) == pytest.approx(100e3 / 600e3, rel=1e-3)
+
+
+# ---------------------------------------------------------------- acquisition
+@pytest.mark.parametrize("order", [2, 3, 4])
+def test_small_step_follows_the_linear_closed_loop(order):
+    p = synth(lf=LoopFilter(order=order, bw="5kHz", phase_margin_deg=55)).pll("vco")
+    step = 1e5
+    tr = p.transient(start=p.target - step, duration=2e-3, points=800)
+    z, poles, k = p.zpk
+    num = np.real(p.loop_gain * k * np.poly(z))
+    den = np.real(np.polymul([1, 0], np.poly(poles)))
+    _, y = signal.step(signal.TransferFunction(num, np.polyadd(den, num)), T=tr.t)
+    assert (tr.freq - tr.start) / step == pytest.approx(y, abs=2e-3)
+    assert 1.1 < y.max() < 1.5                                   # a zero in the loop: it overshoots
+    assert tr.lock_time(100) == pytest.approx(tr.t[np.nonzero(np.abs(y - 1) * step > 100)[0][-1] + 1], abs=1e-5)
+
+
+def test_acquisition_with_cycle_slips():
+    p = synth(lf=LoopFilter(order=3, bw="500Hz")).pll("vco")
+    hop = p.transient(start="100MHz")          # 10.7 MHz away: 9.7 kHz at the detector, far past the loop bandwidth
+    assert hop.cycle_slips >= 1 and hop.locked
+    near = p.transient(start=p.target - 1e5)
+    assert near.cycle_slips == 0 and near.lock_time() < hop.lock_time()
+    assert hop.freq[-1] == pytest.approx(110.7e6, rel=1e-9)
+    assert hop.vtune[-1] == pytest.approx(p.vtune, abs=1e-6)
+    assert hop.vtune[0] == pytest.approx((100e6 - 108e6) / 5e6)
+
+
+def test_mixer_detector_does_not_pull_in_from_far():
+    p = analog().pll("vco")
+    assert p.transient(start="99.9MHz").locked
+    far = p.transient(start="60MHz")           # the beat note is far above the loop bandwidth: nothing pulls
+    assert not far.locked and far.freq[-1] < 61e6
+
+
+def test_summary_text():
+    txt = synth(pd=PhaseDetector(icp_ma=1, leakage_na=10, noise_floor_dbc_hz=-215)).pll("vco").summary()
+    for part in ("locked at 110.7 MHz", "N = 1107", "100 kHz at pd", "bandwidth 5 kHz", "phase margin 50.0°",
+                 "reference spurs", "rms jitter", "charge pump 1 mA"):
+        assert part in txt
+    assert "passive network: C1" in synth(lf=LoopFilter(order=2, bw="5kHz")).pll("vco").summary()
+
+
+# ---------------------------------------------------------------- examples, viewers, command line
+from pathlib import Path  # noqa: E402
+
+from hetsim import load  # noqa: E402
+
+EXAMPLES = Path(__file__).parent.parent / "examples"
+SYNTH = EXAMPLES / "pll_synthesiser.yaml"
+
+
+def test_synthesiser_example():
+    c, st = load(SYNTH)
+    r = c.simulate(st)
+    assert not r.warnings and r.plls["vco"].locked
+    assert r["ifamp.out"].get("LO - RF").freq == pytest.approx(10.7e6)
+    assert r["ifamp.out"].power("LO - RF") == pytest.approx(-53.0, abs=0.05)
+    assert r["split.a"].power("LO") == pytest.approx(7.0, abs=0.02)        # the mixer's nominal drive
+    td = c.simulate_td(st)
+    assert td.plan.resolution == pytest.approx(100e3) and not td.warnings
+    assert td.spectrum("ifamp.out").power_at(10.7e6) == pytest.approx(-53.0, abs=0.1)
+
+
+def test_comb_and_multiplier_example():
+    c, st = load(EXAMPLES / "comb_multiplier_lo.yaml")
+    r = c.simulate(st)
+    assert not r.warnings                    # the mixer's LO arrives late down the chain, but it arrives
+    assert r["x2.out"].get("20*REF").freq == pytest.approx(2e9)
+    wanted = r["iff.out"].get("RF - 20*REF")
+    assert wanted.freq == pytest.approx(140e6) and wanted.power_dbm == pytest.approx(-67.0, abs=0.05)
+    lo = next(s for s in phase_noise_skirts(c, "x2.out") if s.label == "20*REF")
+    assert lo.m == 20                        # the reference's noise at 10 kHz lands 200 kHz out, 20 log(20) = 26 dB up
+    assert lo.density(np.array([2e5]))[0] - r["x2.out"].power("20*REF") == pytest.approx(-155 + 26.02, abs=0.2)
+
+
+def test_viewer_parameters_and_grid():
+    from hetsim.viewer import ViewerModel, describe
+    m = ViewerModel.from_file(SYNTH)
+    assert m.default_resolution == pytest.approx(100e3)        # the comparison frequency, which no source emits
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(m.base)}
+    assert g["vco"]["f0"]["kind"] == "freq" and g["vco"]["kvco"]["value"] == 5e6
+    assert g["vco"]["phase_noise"]["kind"] == "pn" and g["vco"]["phase_noise"]["value"][0] == [1e3, -70.0]
+    assert g["pfd"]["kd"]["when"] == {"mode": ["mixer"]} and g["pfd"]["icp_ma"]["unit"] == "mA"
+    assert g["lf"]["bw"]["optional"] and g["lf"]["bw"]["enabled"] and g["lf"]["order"]["kind"] == "int"
+    assert g["ndiv"]["n"]["kind"] == "int" and g["ndiv"]["n"]["limits"] == [987, 1187]
+    assert "c1" not in g["lf"]                                  # components are edited in the netlist
+
+
+def test_viewer_follows_the_divider():
+    from hetsim.viewer import ViewerModel
+    m = ViewerModel.from_file(SYNTH)
+    out = m.simulate({"probe": "ifamp.out", "solver": "tone", "params": {"ndiv": {"n": 1087}, "ant": {"tones.0.freq": 98e6}}})
+    assert "locked at 108.7 MHz (1087 x 100 kHz)" in out["notes"][0] and not out["warnings"]
+    wanted = next(t for t in out["tone"] if t["label"] == "LO - RF")
+    assert wanted["f"] == pytest.approx(10.7e6) and wanted["fund"]       # the VCO counts as the mixer's LO
+    out = m.simulate({"probe": "split.a", "solver": "tone", "rbw": 1e3})
+    assert out["has_pn"] and out["skirts"][0]["label"] == "LO" and "LO" in out["pn"]
+    off = m.simulate({"probe": "split.a", "solver": "tone", "rbw": 1e3, "phase_noise": False})
+    assert not off.get("skirts")
+    out = m.simulate({"probe": "split.a", "solver": "td", "params": {"ndiv": {"n": 1300}}})
+    assert "1187 x 100 kHz" in out["notes"][0]                           # the netlist's limits on n hold
+    out = m.simulate({"probe": "split.a", "solver": "td", "params": {"vco": {"fmax": 105e6}}})
+    assert "outside the VCO's range" in out["warnings"] and not out["notes"]
+
+
+def test_viewer_adds_every_new_block():
+    from hetsim.viewer import ViewerModel
+    m = ViewerModel.new()
+    for kind in ("vco", "phase_detector", "loop_filter", "divider", "multiplier", "comb"):
+        info = m.edit({"op": "add", "type": kind})
+        assert info["added"] in {b["name"] for b in info["schematic"]["blocks"]}
+    assert m.simulate({"probe": "load1.in", "incident": True, "solver": "tone"})["tone"]      # still solves, unwired
+
+
+def test_pll_analysis_for_the_viewers():
+    from hetsim.viewer import ViewerModel
+    from hetsim.viewer.analysis import analyse, options
+    m = ViewerModel.from_file(SYNTH)
+    assert options(m)["vcos"] == ["vco"]
+    r = analyse(m, {"kind": "pll", "vco": "vco", "start": "98.7MHz"})
+    assert "locked at 110.7 MHz" in r["text"] and "lock transient from 98.7 MHz: within 1 ppm after" in r["text"]
+    charts = {c["id"]: c for c in r["charts"]}
+    assert list(charts) == ["lock", "vtune", "perr", "gain", "phase", "pn"]
+    assert charts["pn"]["x_log"] and not charts["lock"]["x_log"]
+    assert charts["lock"]["y_unit"] == "MHz" and charts["lock"]["series"][0]["y"][0] == pytest.approx(-12.0)
+    assert charts["lock"]["series"][0]["y"][-1] == pytest.approx(0, abs=1e-6)
+    assert [s["name"] for s in charts["pn"]["series"]] == ["In the loop", "VCO free-running"]
+    wider = analyse(m, {"kind": "pll", "params": {"lf": {"bw": 20e3}}})
+    assert "bandwidth 20 kHz" in wider["text"]
+    assert "no phase-locked loop" in analyse(ViewerModel.new(), {"kind": "pll"})["error"]
+
+
+def test_command_line(capsys, tmp_path):
+    import json
+
+    from hetsim.cli import main
+    assert main(["pll", str(SYNTH), "--from", "98.7MHz", "--noise", "--plot", str(tmp_path / "pll.png")]) == 0
+    out = capsys.readouterr().out
+    assert "locked at 110.7 MHz" in out and "lock transient from 98700000 Hz: within 1 ppm after" in out
+    assert "reference" in out and (tmp_path / "pll.png").stat().st_size > 10000
+    assert main(["pll", str(SYNTH), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)["vco"]
+    assert doc["locked"] and doc["n"] == pytest.approx(1107) and doc["lock_time"] > 0
+    assert doc["spurs"][0]["offset"] == pytest.approx(100e3)
+    assert main(["pll", str(EXAMPLES / "vhf_single_conversion.yaml")]) == 2
+    assert main(["blocks"]) == 0 and "loop_filter" in capsys.readouterr().out

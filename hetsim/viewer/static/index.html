@@ -214,7 +214,7 @@ summary { transition: background 0.4s; }
   <button id="schtoggle" class="on" title="Show or hide the schematic">Schematic</button>
   <button id="edit" title="Edit the netlist source">Netlist</button>
   <button id="export" title="Download the netlist with the current settings">Export netlist</button>
-  <button id="analysis" title="Noise figure, VSWR and receiver budget for the current settings">Analysis</button>
+  <button id="analysis" title="Noise figure, VSWR, receiver budget and phase-locked loops for the current settings">Analysis</button>
   <span id="status"></span>
 </header>
 <main id="main">
@@ -252,7 +252,7 @@ summary { transition: background 0.4s; }
   </div>
 </main>
 <div id="tip"></div>
-<dialog id="andlg" aria-label="Noise figure, VSWR and receiver budget">
+<dialog id="andlg" aria-label="Noise figure, VSWR, receiver budget and phase-locked loops">
   <div id="anform">
     <label>Source, tone</label><div class="row"><select id="ansrc"></select><select id="antone"></select></div>
     <label>Output port</label><div class="row"><select id="anport"></select></div>
@@ -260,11 +260,12 @@ summary { transition: background 0.4s; }
     <label>Budget</label><div class="row"><input type="text" id="anbw" placeholder="channel, e.g. 200kHz (empty: per Hz)"><input type="text" id="anoff" placeholder="blocker offset, e.g. 1MHz (empty: in-band)"></div>
     <label>Look into</label><div class="row"><select id="anlook"></select><input type="text" id="anrange" placeholder="VSWR sweep, e.g. 88MHz:108MHz"></div>
     <label>Vary</label><div class="row"><select id="anvary"></select> from <input type="text" id="anfrom" size="6"> to <input type="text" id="anto" size="6"> points <input type="number" id="anpts" value="11" min="2" max="101" style="width:64px"></div>
+    <label>PLL</label><div class="row"><select id="anvco" title="The loop to analyse, by its VCO"></select><input type="text" id="anstart" placeholder="lock transient starts from, e.g. 100MHz (empty: free-running, or one divider step away)"></div>
     <label>Tolerances</label><div class="row"><span id="antols"></span> runs <input type="number" id="anruns" value="200" min="2" style="width:80px"><input type="text" id="anspecs" placeholder="limits for the yield, e.g. nf_db&lt;=4, sfdr_db&gt;=80"></div>
   </div>
   <div id="anbtns">
     <button data-k="noise">Noise figure</button><button data-k="wires">VSWR at every wire</button><button data-k="match">VSWR sweep</button>
-    <button data-k="budget">Receiver budget</button><button data-k="vary">Vary parameter</button><button data-k="tolerance">Monte Carlo</button>
+    <button data-k="budget">Receiver budget</button><button data-k="vary">Vary parameter</button><button data-k="tolerance">Monte Carlo</button><button data-k="pll" title="Lock, bandwidth and phase margin, reference spurs, phase noise and the lock transient">PLL loop</button>
     <select id="anpick" title="Which chart to show"></select>
     <button id="anclose" class="end">Close</button>
   </div>
@@ -611,6 +612,7 @@ async function simulate() {
       applySnapped(d.snapped);
       const msgs = [];
       if (d.warnings) for (const w of d.warnings.split("\n")) msgs.push(["warn", w]);
+      for (const t of d.notes || []) msgs.push(["", t]);
       if (d.sweep && d.sweep.note) msgs.push(["", d.sweep.note]);
       if (S.rbw && S.solver !== "tone" && S.rbw < (d.resolution || S.resolution)) {
         msgs.push(["", `RBW ${fmtF(S.rbw, 3)} is narrower than the FFT resolution (${fmtF(d.resolution || S.resolution, 3)}): ` +
@@ -1126,7 +1128,7 @@ function portLayout(b) {
     if (p === "lo") top.push(p);
     else if (p === "sweep") bottom.push(p);
     else if (["out", "if", "a", "b"].includes(p)) right.push(p);
-    else if (["in", "rf", "sum", "x", "y"].includes(p)) left.push(p);
+    else if (["in", "rf", "sum", "ref", "fb", "tune", "x", "y"].includes(p)) left.push(p);
     else (left.length <= right.length ? left : right).push(p);
   }
   const out = {};
@@ -1162,9 +1164,18 @@ function symbol(b) {
     case "splitter": return { inset: boxed, svg: box + `<path class="sym" d="M10 24 H26 L54 16 M26 24 L54 32"/>` };
     case "load": return { inset: { l: 12, r: 12, t: 8 }, svg: `<rect class="blk-body" x="12" y="8" width="40" height="32" rx="3"/><text class="symt" x="32" y="28">50 Ω</text>` };
     case "sparam": return { inset: boxed, svg: box + `<text class="symt" x="32" y="28">S21</text>` };
+    // an oscillator with the arrow of a variable part; a phase comparator; a lowpass; and what the others do to frequency
+    case "vco": return { inset: { l: 15, r: 15, t: 7 }, svg: `<circle class="blk-body" cx="32" cy="24" r="17"/><path class="sym" d="M23 26 q4.5 -9 9 0 t9 0 M21 36 L43 12 M43 12 l-6 1 M43 12 l-1 6"/>` };
+    case "phase_detector": return { inset: boxed, svg: box + `<text class="symt" x="32" y="29">${paramOf(b.name, "mode") === "mixer" ? "φ ×" : "PFD"}</text>` };
+    case "loop_filter": return { inset: boxed, svg: box + `<path class="sym" d="M15 16 H30 C38 16 40 34 49 34"/>` };
+    case "divider": return { inset: boxed, svg: box + `<text class="symt" x="32" y="29">÷ ${esc(num4(paramOf(b.name, "n")) || "N")}</text>` };
+    case "multiplier": return { inset: boxed, svg: box + `<text class="symt" x="32" y="29">× ${esc(num4(paramOf(b.name, "n")) || "N")}</text>` };
+    case "comb": return { inset: boxed, svg: box + `<path class="sym" d="M14 36 H50 M18 36 V12 M24 36 V15 M30 36 V18 M36 36 V22 M42 36 V26 M48 36 V30"/>` };
     default: return { inset: boxed, svg: box + `<text class="symt" x="32" y="28">${esc(b.type)}</text>` };
   }
 }
+
+const num4 = (v) => v === null || v === undefined ? "" : String(+(+v).toPrecision(6));
 
 function summary(b) {
   const n = (v) => (+(+v).toFixed(1)).toString();
@@ -1178,6 +1189,12 @@ function summary(b) {
     case "amplifier": return v("gain_db") === null ? "" : n(v("gain_db")) + " dB";
     case "attenuator": return v("loss_db") === null ? "" : n(v("loss_db")) + " dB";
     case "mixer": case "iq_mixer": return v("conversion_loss_db") === null ? "" : "CL " + n(v("conversion_loss_db")) + " dB";
+    case "vco": return `${f(v("f0"))} · ${f(v("kvco"))}/V`;
+    case "phase_detector": return v("mode") === "mixer" ? `${n(v("kd"))} V/rad` : `pump ${num4(v("icp_ma"))} mA`;
+    case "loop_filter": return v("bw") === null ? `order ${v("order")}, as built` : `order ${v("order")} · ${f(v("bw"))} · ${n(v("phase_margin_deg"))}°`;
+    case "divider": return `${n(v("power_dbm"))} dBm`;
+    case "multiplier": return v("power_dbm") !== null ? `${n(v("power_dbm"))} dBm` : `CL ${n(v("conversion_loss_db"))} dB`;
+    case "comb": return `1…${v("max_harmonic")} × f`;
     case "ideal_filter": return v("fmin") !== null && v("fmax") !== null ? range(v("fmin"), v("fmax"))
       : [v("fmin"), v("fmax")].map((x) => x === null ? "…" : f(x)).join(" – ");
     case "filter": {
@@ -1206,7 +1223,7 @@ function autoLayout(sc) {
   // columns follow the signal (longest path from the sources); a branch that drives a mixer's
   // LO port sits one row above that mixer, ending one column before it
   const names = sc.blocks.map((b) => b.name);
-  const side = {}, succ = {}, pred = {}, edges = [], feeds = {};
+  const side = {}, succ = {}, pred = {}, edges = [], feeds = {}, back = {};
   for (const b of sc.blocks) {
     const pl = portLayout(b);
     for (const p of b.ports) side[b.name + "." + p] = pl[p];
@@ -1219,11 +1236,14 @@ function autoLayout(sc) {
     if (!u) continue;
     const bu = u.split(".")[0], bv = v.split(".")[0];
     if (bu === bv) continue;
+    if (v.endsWith(".fb")) { back[bu] = bv; continue; }   // a loop's feedback: not part of the forward order
     succ[bu].push(bv); pred[bv].push(bu);
     if (v.endsWith(".lo")) feeds[bu] = bv; else edges.push([bu, bv]);
   }
   const col = Object.fromEntries(names.map((n) => [n, 0]));
-  for (let it = 0; it < names.length; it++) for (const [u, v] of edges) col[v] = Math.max(col[v], col[u] + 1);
+  // a mixer also comes after whatever drives its LO: a synthesiser can be a longer chain than the signal's
+  const order = edges.concat(Object.entries(feeds));
+  for (let it = 0; it < names.length; it++) for (const [u, v] of order) col[v] = Math.max(col[v], col[u] + 1);
   const loBranch = new Set();
   for (const [u, mix] of Object.entries(feeds)) {
     const shift = col[mix] - 1 - col[u];
@@ -1244,7 +1264,7 @@ function autoLayout(sc) {
       }
     }
   };
-  const main = names.filter((n) => !loBranch.has(n)).sort((a, b) => col[a] - col[b]);
+  const main = names.filter((n) => !loBranch.has(n) && !(n in back)).sort((a, b) => col[a] - col[b]);
   for (const n of main) {
     const p = pred[n].find((q) => row[q] !== undefined);
     place(n, p !== undefined ? row[p] : 0);
@@ -1255,6 +1275,12 @@ function autoLayout(sc) {
       const s = succ[n].find((q) => row[q] !== undefined);
       place(n, s !== undefined ? row[s] : -1);
     }
+  }
+  for (const [n, pd] of Object.entries(back)) {   // the feedback divider sits under the loop, between detector and VCO
+    if (loBranch.has(n) && row[n] !== undefined) used.delete(col[n] + "," + row[n]);
+    col[n] = col[pd] + 1;
+    const r = row[pd] === undefined ? 0 : row[pd];
+    place(n, r < 0 ? r - 1 : r + 1);   // away from the signal's row: above a loop that is itself above
   }
   return Object.fromEntries(names.map((n) => [n, { x: col[n] * 120, y: row[n] * 100 }]));
 }
@@ -1294,7 +1320,14 @@ function route(a, b) {
   const a1 = { x: a.x + a.dx * s, y: a.y + a.dy * s }, b1 = { x: b.x + b.dx * s, y: b.y + b.dy * s };
   const pts = [a, a1];
   const ha = a.dx !== 0, hb = b.dx !== 0;
-  if (ha && hb) { const mx = (a1.x + b1.x) / 2; pts.push({ x: mx, y: a1.y }, { x: mx, y: b1.y }); }
+  // an output feeding an input to its left (a loop's feedback): round by the gap between the rows,
+  // not back through the blocks. Two such wires between the same rows get lines of their own
+  const [r, l] = a.dx > 0 ? [a1, b1] : [b1, a1];
+  if (ha && hb && a.dx !== b.dx && r.x > l.x) {
+    const far = Math.abs(r.y - l.y) > BH;
+    const my = far ? (r.y + l.y) / 2 + (r.y > l.y ? 8 : -8) : Math.max(r.y, l.y) + BH + 40;
+    pts.push({ x: a1.x, y: my }, { x: b1.x, y: my });
+  } else if (ha && hb) { const mx = (a1.x + b1.x) / 2; pts.push({ x: mx, y: a1.y }, { x: mx, y: b1.y }); }
   else if (ha) pts.push({ x: b1.x, y: a1.y });
   else if (hb) pts.push({ x: a1.x, y: b1.y });
   else { const my = (a1.y + b1.y) / 2; pts.push({ x: a1.x, y: my }, { x: b1.x, y: my }); }
@@ -1895,6 +1928,7 @@ async function anOpen() {
   $("anport").selectedIndex = o.outputs.length - 1;
   fillSelect($("anlook"), o.ports);
   fillSelect($("anvary"), o.vary.map((v) => v.path));
+  fillSelect($("anvco"), o.vcos || []);
   anVaryRange();
   $("antols").textContent = `${Object.keys(o.tolerances).length} in the netlist;`;
   $("andlg").showModal();
@@ -1914,6 +1948,7 @@ async function anRun(kind) {
   if (kind === "match") Object.assign(q, { port: $("anlook").value, range: $("anrange").value });
   if (kind === "budget" || kind === "vary" || kind === "tolerance") Object.assign(q, { port: $("anport").value, bw: $("anbw").value.trim(), offset: $("anoff").value.trim() });
   if (kind === "vary") Object.assign(q, { param: $("anvary").value, from: $("anfrom").value, to: $("anto").value, points: +$("anpts").value });
+  if (kind === "pll") Object.assign(q, { vco: $("anvco").value, start: $("anstart").value.trim() });
   if (kind === "tolerance") Object.assign(q, { runs: +$("anruns").value, specs: $("anspecs").value.split(",").map((s) => s.trim()).filter(Boolean) });
   $("anout").textContent = "working…";
   let d;
@@ -1949,9 +1984,11 @@ function anDraw() {
   let y0 = Math.min(...ys), y1 = Math.max(...ys);
   const pad = Math.max((y1 - y0) * 0.08, y1 - y0 < 1 ? 0.5 : 0);
   y0 -= pad; y1 += pad;
-  const x0 = Math.min(...c.x), x1 = Math.max(...c.x) > x0 ? Math.max(...c.x) : x0 + 1;
+  const T = c.x_log ? Math.log10 : (v) => v;   // a logarithmic axis for offsets and loop frequencies
+  const tx = c.x.map(T);
+  const x0 = Math.min(...tx), x1 = Math.max(...tx) > x0 ? Math.max(...tx) : x0 + 1;
   const pl = 58, pr = 16, pt = 34, pb = 36, pw = w - pl - pr, ph = h - pt - pb;
-  const X = (v) => pl + (v - x0) / (x1 - x0) * pw, Y = (v) => pt + (y1 - v) / (y1 - y0) * ph;
+  const X = (v) => pl + (T(v) - x0) / (x1 - x0) * pw, Y = (v) => pt + (y1 - v) / (y1 - y0) * ph;
   AN.geom = { X, c };
   const colours = [css("--series-1"), css("--series-2")];
   ctx.textAlign = "left";
@@ -1977,12 +2014,24 @@ function anDraw() {
     ctx.fillText(num(v), pl - 6, Y(v) + 4);
   }
   const hz = c.x_unit === "Hz";
-  const [us, uu] = hz ? unitFor(x1) : [1, ""];
-  step = niceStep(x1 - x0, pw / 90);
+  const [us, uu] = hz && !c.x_log ? unitFor(x1) : [1, ""];
   ctx.textAlign = "center";
-  for (let v = Math.ceil(x0 / step) * step; v <= x1 + 1e-9 * Math.max(Math.abs(x1), 1); v += step) {
-    ctx.fillStyle = css("--text-muted");
-    ctx.fillText(num(v / us), X(v), h - pb + 14);
+  if (c.x_log) {   // a tick and a grid line at each decade, labelled in full
+    for (let d = Math.ceil(x0 - 1e-9); d <= x1 + 1e-9; d++) {
+      const gx = pl + (d - x0) / (x1 - x0) * pw;
+      ctx.strokeStyle = css("--grid");
+      ctx.beginPath(); ctx.moveTo(gx, pt); ctx.lineTo(gx, pt + ph); ctx.stroke();
+      ctx.fillStyle = css("--text-muted");
+      ctx.textAlign = gx > w - pr - 24 ? "right" : "center";   // the last decade's label stays on the canvas
+      ctx.fillText(hz ? fmtF(Math.pow(10, d), 3) : num(Math.pow(10, d)), gx > w - pr - 24 ? w - 2 : gx, h - pb + 14);
+      ctx.textAlign = "center";
+    }
+  } else {
+    step = niceStep(x1 - x0, pw / 90);
+    for (let v = Math.ceil(x0 / step) * step; v <= x1 + 1e-9 * Math.max(Math.abs(x1), 1); v += step) {
+      ctx.fillStyle = css("--text-muted");
+      ctx.fillText(num(v / us), X(v), h - pb + 14);
+    }
   }
   ctx.fillStyle = css("--text-secondary");
   ctx.fillText(uu ? `${c.x_label} (${uu})` : c.x_label, pl + pw / 2, h - 6);

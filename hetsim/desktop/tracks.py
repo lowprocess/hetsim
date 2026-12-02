@@ -140,7 +140,7 @@ def port_layout(ports: list[str]) -> dict[str, tuple[float, float, int, int]]:
             bottom.append(p)
         elif p in ("out", "if", "a", "b"):
             right.append(p)
-        elif p in ("in", "rf", "sum", "x", "y"):
+        elif p in ("in", "rf", "sum", "x", "y", "ref", "fb", "tune"):
             left.append(p)
         else:
             (left if len(left) <= len(right) else right).append(p)
@@ -158,10 +158,11 @@ def port_layout(ports: list[str]) -> dict[str, tuple[float, float, int, int]]:
 
 def auto_layout(blocks: list[dict], wires: list) -> dict[str, tuple[float, float]]:
     """Columns follow the signal (longest path from the sources); a branch that drives a mixer's
-    LO port sits one row above that mixer, ending one column before it. Returns positions on a
+    LO port sits one row above that mixer, ending one column before it; the divider feeding a phase
+    detector's fb port sits under the loop it closes. Returns positions on a
     COL_PITCH x ROW_PITCH grid."""
     names = [b["name"] for b in blocks]
-    side, succ, pred, edges, feeds = {}, {n: [] for n in names}, {n: [] for n in names}, [], {}
+    side, succ, pred, edges, feeds, back = {}, {n: [] for n in names}, {n: [] for n in names}, [], {}, {}
     for b in blocks:
         for p, pos in port_layout(b["ports"]).items():
             side[f"{b['name']}.{p}"] = pos
@@ -178,6 +179,9 @@ def auto_layout(blocks: list[dict], wires: list) -> dict[str, tuple[float, float
         bu, bv = u.split(".")[0], v.split(".")[0]
         if bu == bv:
             continue
+        if v.endswith(".fb"):       # a loop's feedback: not part of the forward order
+            back[bu] = bv
+            continue
         succ[bu].append(bv)
         pred[bv].append(bu)
         if v.endswith(".lo"):
@@ -185,8 +189,10 @@ def auto_layout(blocks: list[dict], wires: list) -> dict[str, tuple[float, float
         else:
             edges.append((bu, bv))
     col = {n: 0 for n in names}
+    # a mixer also comes after whatever drives its LO: a synthesiser can be a longer chain than the signal's
+    order = edges + list(feeds.items())
     for _ in names:
-        for u, v in edges:
+        for u, v in order:
             col[v] = max(col[v], col[u] + 1)
     lo_branch: set[str] = set()
     for u, mix in feeds.items():
@@ -214,7 +220,7 @@ def auto_layout(blocks: list[dict], wires: list) -> dict[str, tuple[float, float
                     return
             d += 1
 
-    for n in sorted((n for n in names if n not in lo_branch), key=lambda n: col[n]):
+    for n in sorted((n for n in names if n not in lo_branch and n not in back), key=lambda n: col[n]):
         p = next((q for q in pred[n] if q in row), None)
         place(n, row[p] if p is not None else 0)
     for n in sorted(lo_branch, key=lambda n: -col[n]):
@@ -223,6 +229,12 @@ def auto_layout(blocks: list[dict], wires: list) -> dict[str, tuple[float, float
         else:
             s = next((q for q in succ[n] if q in row), None)
             place(n, row[s] if s is not None else -1)
+    for n, pd in back.items():      # the feedback divider sits under the loop, between detector and VCO
+        if n in row:
+            used.discard((col[n], row[n]))
+        col[n] = col[pd] + 1
+        r = row.get(pd, 0)
+        place(n, r - 1 if r < 0 else r + 1)     # away from the signal's row: above a loop that is itself above
     return {n: (col[n] * COL_PITCH, row[n] * ROW_PITCH) for n in names}
 
 
@@ -242,7 +254,14 @@ def route(a: tuple, b: tuple) -> list[tuple[float, float]]:
     b1 = (b[0] + b[2] * s, b[1] + b[3] * s)
     pts = [(a[0], a[1]), a1]
     ha, hb = a[2] != 0, b[2] != 0
-    if ha and hb:
+    r, l = (a1, b1) if a[2] > 0 else (b1, a1)
+    if ha and hb and a[2] != b[2] and r[0] > l[0]:
+        # an output feeding an input to its left (a loop's feedback): round by the gap between the rows, not
+        # back through the blocks. Two such wires between the same rows get lines of their own
+        far = abs(r[1] - l[1]) > BH
+        my = (r[1] + l[1]) / 2 + (8 if r[1] > l[1] else -8) if far else max(r[1], l[1]) + BH + 40
+        pts += [(a1[0], my), (b1[0], my)]
+    elif ha and hb:
         mx = (a1[0] + b1[0]) / 2
         pts += [(mx, a1[1]), (mx, b1[1])]
     elif ha:

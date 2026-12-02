@@ -75,6 +75,12 @@ python -m hetsim run examples/vhf_cable.yaml -p iff.out --band 10MHz:12MHz
 python -m hetsim match examples/vhf_reactive.yaml --port iff.in --range 10.2MHz:11.2MHz --points 21
 python -m hetsim run examples/vhf_reactive_pad.yaml -p ifamp.out --sort power --limit 8
 
+# a PLL synthesiser as the LO: lock, phase margin, reference spurs, phase noise and the lock transient
+python -m hetsim pll examples/pll_synthesiser.yaml --noise
+python -m hetsim pll examples/pll_synthesiser.yaml --from 98.7MHz --plot pll.png
+python -m hetsim run examples/pll_synthesiser.yaml -p split.a --min-dbm -120
+python -m hetsim run examples/comb_multiplier_lo.yaml -p x2.out --min-dbm -100     # comb, bandpass and doubler
+
 # two architectures side by side
 python -m hetsim budget examples/rx_superhet.yaml examples/rx_direct_conversion.yaml --tone RF --bw 200kHz --offset 1MHz
 

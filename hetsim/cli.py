@@ -114,6 +114,17 @@ def main(argv=None):
     t.add_argument("--workers", type=int, help="processes (default: one per physical core; 1: none)")
     t.add_argument("--json", action="store_true")
 
+    q = sub.add_parser("pll", help="phase-locked loops: lock, bandwidth and margin, spurs, phase noise, lock transient")
+    q.add_argument("netlist")
+    q.add_argument("--vco", help="the loop to report, by its VCO (default: every loop)")
+    q.add_argument("--from", dest="start", help="lock transient: the frequency the VCO starts from "
+                                                "(default: its free-running frequency)")
+    q.add_argument("--duration", help="lock transient: how long to run, seconds (default: 30 / loop bandwidth)")
+    q.add_argument("--tol", help="lock means staying within this of the lock frequency, e.g. 1kHz (default: 1 ppm)")
+    q.add_argument("--noise", action="store_true", help="also list each contribution to the phase noise by offset")
+    q.add_argument("--json", action="store_true")
+    q.add_argument("--plot", help="save the lock transient, loop gain and phase noise as a figure (png/svg/pdf)")
+
     sub.add_parser("blocks", help="list block types and their parameters")
 
     v = sub.add_parser("view", help="open the live FFT viewer in a browser")
@@ -156,6 +167,9 @@ def main(argv=None):
         return _tolerance(a)
 
     circuit, st = load(a.netlist)
+
+    if a.cmd == "pll":
+        return _run_pll(a, circuit)
 
     if a.cmd == "run" and a.solver == "td":
         return _run_td(a, circuit, st)
@@ -345,6 +359,56 @@ def _match(a, circuit, st):
         print(f"looking into {m.port} at {parse_freq(a.freq):g} Hz: VSWR {m.vswr:.3f}:1, return loss "
               f"{m.return_loss_db:.2f} dB, mismatch loss {m.mismatch_loss_db:.3f} dB, worst case VSWR {m.vswr_worst:.3f}:1, "
               f"phased VSWR {m.vswr_phased:.3f}:1")
+    return 0
+
+
+def _run_pll(a, circuit):
+    plls = circuit.resolve()
+    if a.vco:
+        if a.vco not in plls:
+            print(f"no phase-locked loop around {a.vco!r}; loops: {', '.join(plls) or 'none'}", file=sys.stderr)
+            return 2
+        plls = {a.vco: plls[a.vco]}
+    if not plls:
+        print("no phase-locked loop in this netlist: a VCO's tune port needs a phase detector behind it, "
+              "through a loop filter", file=sys.stderr)
+        return 2
+    tol = parse_freq(a.tol) if a.tol else None
+    doc, runs = {}, {}
+    for name, p in plls.items():
+        tr = None
+        if p.target is not None and p.detector and p.bandwidth:
+            tr = p.transient(start=a.start, duration=float(a.duration) if a.duration else None)
+        runs[name] = tr
+        if a.json:
+            doc[name] = {"locked": p.locked, "reason": p.reason, "freq": p.freq, "target": p.target, "f_ref": p.f_ref,
+                         "f_pd": p.f_pd, "n": p.n, "r": p.r, "bandwidth": p.bandwidth, "phase_margin": p.phase_margin,
+                         "vtune": p.vtune, "spurs": [{"offset": f, "dbc": d} for f, d in (p.spurs() if p.locked else [])],
+                         "phase_noise": ({k: [float(x) for x in v] for k, v in p.noise.items()}
+                                         | {"offset": [float(x) for x in p.offsets]}) if p.noise else None,
+                         "lock_time": tr.lock_time(tol) if tr else None, "warnings": p.warnings}
+            continue
+        print(p.summary())
+        if tr is not None:
+            lt = tr.lock_time(tol)
+            within = f"{a.tol}" if a.tol else "1 ppm"
+            print(f"  lock transient from {tr.start:.10g} Hz: " +
+                  (f"within {within} after {lt * 1e6:.4g} µs" if lt is not None else
+                   f"not within {within} after {tr.t[-1] * 1e6:.4g} µs") +
+                  (f", {tr.cycle_slips} cycle slip(s)" if tr.cycle_slips else ""))
+        if a.noise:
+            print(p.noise_table())
+        print()
+    if a.json:
+        json.dump(doc, sys.stdout, indent=1)
+        print()
+    if a.plot:
+        import matplotlib.pyplot as plt
+        from .plot import plot_pll
+        name = next(iter(plls))
+        fig = plot_pll(plls[name], runs[name], title=f"{circuit.name}: loop around {name}")
+        fig.savefig(a.plot, dpi=150)
+        plt.close(fig)
     return 0
 
 

@@ -315,13 +315,19 @@ def _noop():
     return None
 
 
-def _sweep_chunk(key: str, netlist: dict, settings, swept: list, freqs: list, ports):
-    """Worker: simulate one chunk of sweep steps. Returns compact per-step results."""
+def _sweep_chunk(key: str, netlist: dict, settings, swept: list, freqs: list, ports, hold=None):
+    """Worker: simulate one chunk of sweep steps. Returns compact per-step results. `hold` ({VCO: Hz})
+    keeps those VCOs at those frequencies instead of re-locking them at each step."""
     global _WORKER
     from .netlist import from_dict
     if _WORKER is None or _WORKER[0] != key:
         _WORKER = (key, from_dict(netlist)[0])
     c = _WORKER[1]
+    for name, b in c.blocks.items():
+        if b.kind == "vco":
+            b.hold = bool(hold) and name in hold
+            if b.hold:
+                b.tone.freq = hold[name]
     tones = [c.blocks[b].specs[i] for b, i in swept]
     out = []
     for fs in freqs:
@@ -495,11 +501,36 @@ def phase_noise_skirts(circuit: Circuit, ref, settings: Settings | None = None, 
     rounds of at most `max_new` solves. A blocker's converted noise is thus followed through
     the IF filter: reciprocal mixing. Valid while the phase noise is a small perturbation.
     """
+    circuit.resolve()     # a VCO in a loop carries the loop's phase noise, known once the loop is solved
     noisy = [t for b in circuit.blocks.values() for t in getattr(b, "specs", [])
              if t.phase_noise and not t.mute and t.mode != "wideband"]
     if not noisy:
         return []
     nominal = nominal or circuit.simulate(settings)
+    with held_vcos(circuit):
+        return _skirts(circuit, ref, settings, incident, per_side, workers, nominal, min_dbm_hz, refine_db, rounds,
+                       max_new, noisy)
+
+
+class held_vcos:
+    """Inside this, VCOs keep their present frequency instead of following their loops, and ignore their
+    tuning line. Detuning a tone to trace its phase noise must not move the loops with it: a loop's
+    response to noise is already in its VCO's profile."""
+
+    def __init__(self, circuit):
+        self.vcos = [b for b in circuit.blocks.values() if b.kind == "vco"]
+
+    def __enter__(self):
+        for b in self.vcos:
+            b.hold = True
+
+    def __exit__(self, *exc):
+        for b in self.vcos:
+            b.hold = False
+
+
+def _skirts(circuit, ref, settings, incident, per_side, workers, nominal, min_dbm_hz, refine_db, rounds, max_new,
+            noisy) -> list:
     nom = {t.vec: t.freq for t in (nominal.incident(ref) if incident else nominal[ref])}
     out = []
     for t in noisy:
@@ -548,8 +579,10 @@ def _parallel(circuit, settings, swept, grids, idx, workers, ports) -> list:
     idx = list(idx)
     size = -(-len(idx) // workers)
     chunks = [idx[k:k + size] for k in range(0, len(idx), size)]
+    # held VCOs (phase-noise detuning) stay where they are; a stepped tone's own steps then override that
+    hold = {n: b.tone.freq for n, b in circuit.blocks.items() if b.kind == "vco" and b.hold} or None
     futs = [_pool().submit(_sweep_chunk, key, netlist, st, where,
-                           [[float(g[i]) for g in grids] for i in chunk], keep) for chunk in chunks]
+                           [[float(g[i]) for g in grids] for i in chunk], keep, hold) for chunk in chunks]
     out = []
     for f in futs:
         for inc, outg, it, conv, warn in f.result():

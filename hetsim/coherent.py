@@ -128,4 +128,6 @@ def simulate_coherent(circuit, st):
         warnings.setdefault("<solver>", []).append(
             f"did not converge in {st.max_iter} rounds. A loop through a nonlinear block does this, such as a mixer with "
             "reflective filters on both ports: put a pad of about 6 dB on one side, or give one filter a plain vswr")
+    from .circuit import settle_warnings
+    settle_warnings(circuit, warnings, lambda port: len(incident[port]) > 0)
     return Result(circuit, incident, outgoing, it, converged, warnings, st)

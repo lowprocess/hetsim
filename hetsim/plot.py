@@ -186,3 +186,63 @@ def plot_waveform(result, port, ax=None, tmax=None, incident=False, title=None, 
     if title:
         ax.set_title(title, color=INK, loc="left", fontsize=11)
     return ax
+
+
+def plot_pll(pll, transient=None, title=None):
+    """A loop at a glance: the lock transient, the loop gain with its margin, and the phase noise by
+    contribution. `transient` defaults to pll.transient(). Returns the figure."""
+    import matplotlib.pyplot as plt
+    from .units import fmt_freq
+    if transient is None and pll.target is not None and pll.detector and pll.bandwidth:
+        transient = pll.transient()
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.4), facecolor=SURFACE)
+    ax = _ax(axes[0])
+    if transient is not None:
+        t = transient.t
+        scale, unit = next(((s, u) for s, u in ((1.0, "s"), (1e-3, "ms"), (1e-6, "µs")) if t[-1] >= s), (1e-9, "ns"))
+        err = transient.freq - transient.target
+        fs, fu = next(((s, u) for s, u in ((1e6, "MHz"), (1e3, "kHz")) if np.max(np.abs(err)) >= s), (1.0, "Hz"))
+        ax.plot(t / scale, err / fs, color=C1, linewidth=1.6)
+        lt = transient.lock_time()
+        if lt is not None and lt > 0:
+            ax.axvline(lt / scale, color=INK2, linewidth=0.8, linestyle=":")
+            ax.annotate(f"within 1 ppm\nafter {lt / scale:.3g} {unit}", (lt / scale, 0), xytext=(6, 18),
+                        textcoords="offset points", fontsize=8, color=INK)
+            ax.set_xlim(-0.02 * min(t[-1], 4 * lt) / scale, min(t[-1], 4 * lt) / scale)   # the settling, not the wait after
+        ax.set_xlabel(f"time ({unit})", color=INK2)
+        ax.set_ylabel(f"frequency error ({fu})", color=INK2)
+        ax.set_title(f"lock from {fmt_freq(transient.start, 7)} to {fmt_freq(transient.target, 7)}", fontsize=10, color=INK,
+                     loc="left")
+    else:
+        ax.set_title("no lock transient: " + (pll.reason or "no loop"), fontsize=10, color=INK, loc="left")
+    ax = _ax(axes[1])
+    if pll.bandwidth:
+        f = np.geomspace(pll.bandwidth / 100, pll.bandwidth * 100, 300)
+        ax.semilogx(f, 20 * np.log10(np.abs(pll.open_loop(f))), color=C1, linewidth=1.6, label="open loop")
+        ax.semilogx(f, 20 * np.log10(np.abs(pll.closed_loop(f))), color=C2, linewidth=1.6, label="closed loop")
+        ax.axvline(pll.bandwidth, color=INK2, linewidth=0.8, linestyle=":")
+        ax.set_ylim(-60, 60)
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK)
+        ax.set_title(f"loop gain: bandwidth {fmt_freq(pll.bandwidth, 3)}, phase margin {pll.phase_margin:.0f}°",
+                     fontsize=10, color=INK, loc="left")
+    ax.set_xlabel("frequency (Hz)", color=INK2)
+    ax.set_ylabel("gain (dB)", color=INK2)
+    ax = _ax(axes[2])
+    if pll.noise.get("total") is not None:
+        for (k, y), col in zip(((k, v) for k, v in pll.noise.items() if k != "total"), (C2, C3, INK2)):
+            ax.semilogx(pll.offsets, y, color=col, linewidth=1.2, label=k)
+        ax.semilogx(pll.offsets, pll.noise["total"], color=C1, linewidth=2, label="total")
+        lo = float(np.min(pll.noise["total"]))
+        ax.set_ylim(lo - 10, float(np.max(pll.noise["total"])) + 10)
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK)
+        rms = pll.integrated_noise()
+        ax.set_title(f"phase noise at {fmt_freq(pll.freq, 7)}" + (f": {rms[0]:.2g}° rms" if rms else ""), fontsize=10,
+                     color=INK, loc="left")
+    else:
+        ax.set_title("no phase noise given", fontsize=10, color=INK, loc="left")
+    ax.set_xlabel("offset (Hz)", color=INK2)
+    ax.set_ylabel("dBc/Hz", color=INK2)
+    if title:
+        fig.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
+    fig.tight_layout()
+    return fig

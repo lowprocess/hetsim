@@ -9,6 +9,7 @@
 | `hetsim/circuit.py` | The block graph and the tone solver |
 | `hetsim/coherent.py` | The coherent tone solver, with its direct network solve |
 | `hetsim/td/` | The time-domain solver and its block models |
+| `hetsim/pll.py` | Phase-locked loops: finding them, where they lock, stability, noise, the lock transient |
 | `hetsim/analysis.py` | Response search, band sweeps, phase noise |
 | `hetsim/smallsignal.py` | Noise figure and port match |
 | `hetsim/budget.py` | The receiver budget and parameter sweeps, built on the small-signal trace |
@@ -54,6 +55,27 @@ periodic: linear blocks multiply the spectrum by their complex response, and non
 sample by sample. Waveforms add in amplitude and phase, so same-bin products interfere, which the
 power solver can't show. Block models are in `td/models.py`. With reflections present, the linear network
 is solved per FFT bin, as above, and only what blocks add beyond their linear paths goes round.
+
+## Phase-locked loops
+
+Plain iteration can't solve a loop whose gain is far above one, so the loops are solved first.
+`Circuit.simulate()` calls `pll.resolve()`, which traces each VCO's `tune` port back to a phase
+detector and the detector's inputs back to their origins, sets the VCO's tone to the lock frequency,
+designs the loop filter if it is given by bandwidth and margin, and gives the tone the loop's phase
+noise. The solvers then run as for any circuit, with no feedback left to iterate:
+
+- The detector emits only its own ripple, whatever arrives at its inputs.
+- The loop filter is a `TwoPort` whose gain is its transimpedance over 50 Ω: tuning-line waves are
+  volts across the reference impedance.
+- The VCO turns what arrives at `tune` into FM, multiplied by 1 / (1 + L), the closed loop's answer
+  to a disturbance on the tuning line.
+
+Detuning a tone to trace its phase noise must not move the loops with it, so `phase_noise_skirts`
+holds the VCOs (`analysis.held_vcos`), in worker processes too.
+
+A divider's output is a fraction of its input's symbol. The symbol's name carries the denominator
+(`LO/8`), and `spectrum.vec_comb` keeps such symbols in lowest terms, so vectors stay tuples of
+whole numbers and the same product always has the same vector.
 
 ## Small-signal analyses
 

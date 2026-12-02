@@ -1,7 +1,8 @@
-"""Noise, match and budget for both viewers: text tables and chart data as plain JSON.
+"""Noise, match, budget and phase-locked loops for both viewers: text tables and chart data as plain JSON.
 
 A chart is {id, title, x, x_label, x_unit, y_unit, series: [{name, y}]}, with one y unit per chart:
-measures on different scales become separate charts, which the viewers show one at a time.
+measures on different scales become separate charts, which the viewers show one at a time. With
+x_log, x is drawn on a logarithmic axis (offsets and loop frequencies, in Hz).
 """
 from __future__ import annotations
 
@@ -48,11 +49,12 @@ def options(model) -> dict:
             if p["kind"] in ("number", "level") and (not p["optional"] or p["enabled"]) and not p["path"].endswith("phase"):
                 vary.append({"path": f"{g['block']}.{p['path']}", "value": p["value"], "min": p["min"], "max": p["max"]})
     return {"sources": sources, "ports": ports, "outputs": outputs, "vary": vary, "tolerances": tolerances_of(c),
+            "vcos": [n for n, b in c.blocks.items() if b.kind == "vco"],
             "metrics": [{"id": k, "label": v[0], "unit": v[1]} for k, v in METRICS.items()]}
 
 
 def analyse(model, req: dict) -> dict:
-    """req: kind (noise | wires | match | budget | vary), params (slider edits), and what the kind needs.
+    """req: kind (noise | wires | match | budget | vary | tolerance | pll), params (slider edits), and what the kind needs.
     Returns {text, charts}; {error} for anything the circuit or the request can't answer."""
     try:
         return _run(model, req)
@@ -87,6 +89,8 @@ def _run(model, req: dict) -> dict:
                    [("Phased", sw.vswr_phased), ("Worst case", sw.vswr_worst)], "VSWR"),
             _chart("rl", f"Return loss looking into {sw.port}", x, "Frequency", "Hz", "dB",
                    [("Return loss", sw.return_loss_db)])]}
+    if kind == "pll":
+        return _pll(c, req)
     kw = dict(source=source, tone=tone, port=port, bw=req.get("bw") or None, offset=req.get("offset") or None,
               snr_db=float(req.get("snr") if req.get("snr") not in (None, "") else 10.0))
     if kind == "budget":
@@ -116,9 +120,77 @@ def _run(model, req: dict) -> dict:
     raise ValueError(f"unknown analysis {kind!r}")
 
 
-def _chart(id_, title, x, x_label, x_unit, y_unit, series, y_label=None) -> dict:
+def _scaled(values, units) -> tuple[list, str]:
+    """Values in the largest of `units` ((scale, name), largest first) that keeps the peak at one or more."""
+    top = max((abs(v) for v in values), default=0.0)
+    scale, name = next(((s, u) for s, u in units if top >= s), units[-1])
+    return [v / scale for v in values], name
+
+
+def _pll(c, req: dict) -> dict:
+    """A loop's summary, its lock transient, its gain and its phase noise. req: vco (name; default: the
+    only loop), start (the frequency the VCO hops from; default: one step of the divider away), duration."""
+    plls = c.resolve()
+    if not plls:
+        raise ValueError("no phase-locked loop here: a VCO's tune port needs a phase detector behind it, through a loop filter")
+    name = req.get("vco") or next(iter(plls))
+    if name not in plls:
+        raise ValueError(f"{name} isn't in a phase-locked loop; loops: {', '.join(plls)}")
+    p = plls[name]
+    text = p.summary()
+    charts = []
+    if p.target is not None and p.detector and p.bandwidth:
+        start = parse_freq(req["start"]) if req.get("start") else None
+        if start is None:        # free-running if that is somewhere else, or else one divider step away
+            start = p.f0 if abs(p.f0 - p.target) > 1e-6 * p.target else p.target - p.f_pd * max(p.n / round(max(p.n, 1)), 1)
+        tr = p.transient(start=start, duration=float(parse_freq(req["duration"])) if req.get("duration") else None,
+                         points=600)
+        lock = tr.lock_time()
+        text += (f"\n\nlock transient from {_ff(start)}: " +
+                 (f"within 1 ppm after {_ft(lock)}" if lock is not None else f"not locked after {_ft(tr.t[-1])}") +
+                 (f", {tr.cycle_slips} cycle slip(s)" if tr.cycle_slips else ""))
+        t, tu = _scaled(tr.t.tolist(), ((1.0, "s"), (1e-3, "ms"), (1e-6, "µs"), (1e-9, "ns")))
+        err, eu = _scaled((tr.freq - tr.target).tolist(), ((1e6, "MHz"), (1e3, "kHz"), (1.0, "Hz")))
+        charts += [_chart("lock", f"{name}: frequency while locking, against {_ff(tr.target)}", t, f"Time ({tu})", "", eu,
+                          [("Frequency error", err)], f"Frequency error ({eu})"),
+                   _chart("vtune", f"{name}: tuning voltage while locking", t, f"Time ({tu})", "", "V",
+                          [("Tuning voltage", tr.vtune.tolist())], "Tuning voltage (V)"),
+                   _chart("perr", f"{name}: phase error at {p.detector} while locking", t, f"Time ({tu})", "", "deg",
+                          [("Phase error", np.degrees(tr.phase_error).tolist())], "Phase error (deg)")]
+        f = np.geomspace(p.bandwidth / 100, p.bandwidth * 100, 161)
+        ol, cl = p.open_loop(f), p.closed_loop(f)
+        charts += [_chart("gain", f"{name}: loop gain", f.tolist(), "Frequency", "Hz", "dB",
+                          [("Open loop", 20 * np.log10(np.abs(ol))), ("Closed loop", 20 * np.log10(np.abs(cl)))],
+                          "Gain (dB)", x_log=True),
+                   _chart("phase", f"{name}: open-loop phase (margin is its height above -180 at {_ff(p.bandwidth)})",
+                          f.tolist(), "Frequency", "Hz", "deg",
+                          [("Open loop", np.degrees(np.unwrap(np.angle(ol))))], "Phase (deg)", x_log=True)]
+    if p.noise.get("total") is not None:
+        text += "\n\n" + p.noise_table()
+        series = [("In the loop", p.noise["total"])]
+        if "vco" in p.noise:
+            vco = c.blocks[name]
+            from ..blocks.sources import ToneSpec
+            free = ToneSpec(0.0, 0.0, phase_noise=vco.pn_free).pn_dbc
+            series.append(("VCO free-running", [free(x) for x in p.offsets]))
+        charts.append(_chart("pn", f"{name}: phase noise at {_ff(p.freq)}", p.offsets.tolist(), "Offset", "Hz", "dBc/Hz",
+                             series, "Phase noise (dBc/Hz)", x_log=True))
+    return {"text": text, "charts": charts}
+
+
+def _ff(f: float) -> str:
+    from ..units import fmt_freq
+    return fmt_freq(f, 7)
+
+
+def _ft(t: float) -> str:
+    from ..units import fmt_si
+    return fmt_si(t, "s", 3)
+
+
+def _chart(id_, title, x, x_label, x_unit, y_unit, series, y_label=None, x_log=False) -> dict:
     return {"id": id_, "title": title, "x": x, "x_label": x_label, "x_unit": x_unit, "y_unit": y_unit,
-            "y_label": y_label or y_unit,
+            "y_label": y_label or y_unit, "x_log": x_log,
             "series": [{"name": n, "y": _clean(y)} for n, y in series]}
 
 

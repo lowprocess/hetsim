@@ -63,6 +63,18 @@ In priority order:
 - **Digital filtering.** Filters after an `adc` count as analogue for noise, so they add a little kT0 that a digital filter wouldn't.
 - **Spur tables.** The `dbm_generic` preset holds illustrative values, not any real part. Load a chart from CSV for real figures.
 
+### Phase-locked loops
+
+- **The lock transient is averaged.** It is a phase-domain model with the detector's output averaged over each time step. It has no ripple inside a reference cycle, and no sampling effects, so a loop wider than a tenth of the comparison frequency is less stable than it shows. Such a loop gets a warning.
+- **An unlocked loop is shown free-running.** The beat note that pulls a real VCO about isn't put on the spectrum. `PLL.transient()` shows it.
+- **Fractional-N.** A fractional divide ratio gives the average frequency only. There are no fractional spurs and no sigma-delta noise.
+- **Detector and pump.** There is no charge-pump mismatch, dead zone or voltage compliance, and the leakage ripple is a train of narrow pulses with equal harmonics. The reference spurs come from `leakage_na` alone.
+- **Noise sources.** The loop filter's resistors and the dividers add no noise. The detector's floor is flat, with no flicker corner.
+- **Loop topology.** The feedback and reference paths may hold dividers, multipliers, filters, amplifiers, pads and splitters. A mixer in the feedback path (an offset loop) isn't followed, and that VCO free-runs with a warning.
+- **Designed filters above order 2 have no component values.** A filter given by `bw` and `phase_margin_deg` lists its passive network for orders 1 and 2. For orders 3 and 4 it gives the zero and poles only.
+- **Divider, multiplier and comb take one carrier.** The strongest input tone is the carrier, and other tones within half its frequency are its phase modulation. The power solver adds a pair of sidebands as phase modulation, which overstates an amplitude-modulated pair.
+- **Product order of a fraction.** `LO/369` counts as order 1 although it is the third harmonic of `LO/1107`, because fractions are kept in lowest terms.
+
 ### Tolerances
 
 - **Draws are independent.** Parameters that move together on a real part, such as gain and NF, can't be correlated.

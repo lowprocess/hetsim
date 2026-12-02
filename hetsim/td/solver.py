@@ -90,12 +90,8 @@ def _gcd_hz(freqs) -> float:
 
 def make_plan(circuit: Circuit, tds: TDSettings, tone_result) -> Plan:
     notes = []
-    freqs = []
-    for b in circuit.blocks.values():
-        for t in getattr(b, "tones", []):
-            freqs.append(t.freq)
-        if getattr(b, "sample_rate", None):   # an ADC's samples must fall on the grid too
-            freqs.append(b.sample_rate)
+    # source tones, VCOs where they lock, ADC sample rates and divider outputs must all fall on the grid
+    freqs = circuit.grid_freqs()
     if tds.resolution is not None:
         df = parse_freq(tds.resolution)
     else:
@@ -278,6 +274,9 @@ def simulate_td(circuit: Circuit, settings: Settings | None = None, td=None, **t
     warnings: dict[str, list[str]] = {}
     if plan.notes:
         warnings["<plan>"] = list(plan.notes)
+    for name, pll in tone.plls.items():      # a loop that can't lock, or only just: said by both solvers
+        if pll.warnings:
+            warnings[name] = list(pll.warnings)
 
     def make_ctx(name):
         def warn(msg, _n=name):
@@ -347,6 +346,8 @@ def simulate_td(circuit: Circuit, settings: Settings | None = None, td=None, **t
                                                        "no steady state, these levels mean nothing")
     if not converged:
         warnings.setdefault("<solver>", []).append(f"did not converge in {tds.max_iter} iterations")
+    from ..circuit import settle_warnings
+    settle_warnings(circuit, warnings, lambda port: bool(incident[port].any()))
     return TDResult(circuit, plan, tds, incident, outgoing, it, converged, warnings, tone)
 
 
@@ -441,6 +442,7 @@ class TDResult:
         self.converged = converged
         self.warnings = warnings
         self.tone = tone   # the tone-solver result used for planning and labelling
+        self.plls = getattr(tone, "plls", {})   # {VCO name: hetsim.pll.PLL}
 
     @property
     def t(self) -> np.ndarray:

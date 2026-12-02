@@ -12,11 +12,13 @@
 """
 from .analysis import (BandSweep, Response, ResponseTable, Skirt, Sweep, SweptProduct, band_sweep, find_responses,
                        phase_noise_skirts, response_sweep)
-from .blocks import (ADC, REGISTRY, SPUR_PRESETS, Amplifier, Attenuator, Block, Filter, IdealFilter, IQMixer, Line, Load, Mixer,
-                     Source, SParamFilter, Splitter, SpurTable, register)
+from .blocks import (ADC, REGISTRY, SPUR_PRESETS, VCO, Amplifier, Attenuator, Block, CombGenerator, Divider, Filter,
+                     IdealFilter, IQMixer, Line, Load, LoopFilter, Mixer, Multiplier, PhaseDetector, Source,
+                     SParamFilter, Splitter, SpurTable, register)
 from .budget import Budget, BudgetSweep, Stage, budget_sweep, compare_budgets, receiver_budget
 from .circuit import Circuit, Result, Settings
 from .netlist import from_dict, load, save, to_dict
+from .pll import PLL, PLLError, Transient
 from .smallsignal import (Interface, MatchSweep, MismatchReport, NoiseFigure, NoiseSweep, PortMatch, match_sweep,
                           mismatch_report, noise_figure, noise_sweep, port_match)
 from .spectrum import Spectrum, Tone, vec, vec_label
