@@ -439,3 +439,45 @@ def test_pll_window_and_analysis_dialog(app, tmp_path):
         d.close()
     finally:
         _dispose(w, app)
+
+
+def test_flipped_ports_and_routes():
+    from hetsim.desktop.tracks import port_layout
+    assert port_layout(["in", "out"]) == {"in": (0.0, 24.0, -1, 0), "out": (64.0, 24.0, 1, 0)}
+    assert port_layout(["in", "out"], flip=True) == {"in": (64.0, 24.0, 1, 0), "out": (0.0, 24.0, -1, 0)}
+    flipped = port_layout(["rf", "lo", "if"], flip=True)
+    assert flipped["rf"][0] == 64 and flipped["if"][0] == 0 and flipped["lo"] == (32.0, 0.0, 0, -1)   # the LO stays on top
+    # two ports facing right (an output into a flipped block's input): out past both, then back in
+    pts = route((664, 32, 1, 0), (584, 154, 1, 0))
+    assert [p[0] for p in pts] == [664, 676, 676, 676, 596, 584]
+    # and two facing left (a flipped block's output into an input on its left)
+    pts = route((520, 154, -1, 0), (300, 32, -1, 0))
+    assert [p[0] for p in pts] == [520, 508, 288, 288, 288, 300]
+
+
+def test_flip_in_the_window(app, tmp_path):
+    from hetsim.desktop.app import MainWindow
+    f = tmp_path / "synth.yaml"
+    f.write_text(SYNTH.read_text())
+    m = ViewerModel.from_file(f)
+    m.sweep_workers = 1
+    w = MainWindow(m, sync=True, settings=_settings(tmp_path))
+    w.resize(1400, 900)
+    w.show()
+    app.processEvents()
+    try:
+        ndiv, lf = w.sch.blocks["ndiv"], w.sch.blocks["lf"]
+        assert ndiv.flip and ndiv.layout["in"][0] == 64 and ndiv.layout["out"][0] == 0     # as the netlist draws it
+        assert not lf.flip and lf.ports["out"].output and not lf.ports["in"].output         # arrowhead out, ring in
+        assert "output" in lf.ports["out"].toolTip() and "input" in lf.ports["in"].toolTip()
+        w.sch.select_block("lf")
+        w.sch.flip_selected()
+        app.processEvents()
+        assert w.sch.blocks["lf"].flip and w.model.base["layout"]["lf"]["flip"] is True
+        assert w.sch.blocks["lf"].isSelected() and w.undo_btn.isEnabled()
+        w.grab()                                                   # a mirrored symbol paints
+        w.sch.flip_selected()
+        app.processEvents()
+        assert not w.sch.blocks["lf"].flip and "flip" not in w.model.base["layout"]["lf"]
+    finally:
+        _dispose(w, app)

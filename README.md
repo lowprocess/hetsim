@@ -417,9 +417,9 @@ print(pll.transient(start="98.7MHz").lock_time())
 | type | what it models |
 |---|---|
 | `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
-| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet |
+| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one |
 | `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one |
-| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` stands for a fractional-N divider's average |
+| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus` |
 | `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
 | `comb` | Every harmonic up to `max_harmonic`: `power_dbm`, `slope_db` per line, and `pulse_width_ps` for a sin(x)/x envelope. Follow it with a bandpass to pick a line |
 
@@ -486,15 +486,74 @@ python -m hetsim pll examples/pll_synthesiser.yaml --noise                 # loc
 python -m hetsim pll examples/pll_synthesiser.yaml --from 98.7MHz --plot pll.png
 ```
 
+**Fractional-N.** A divider with a fractional `n` and `sd_order` runs its sigma-delta modulator cycle
+by cycle (`hetsim/fracn.py`): 1 is a plain accumulator, 2 and 3 are MASH 1-1 and 1-1-1. The timing
+error of each divided edge goes through the phase detector and onto the tuning line, as the reference
+ripple does, so its spurs come out of all three solvers, labelled as fractions of the reference
+(`LO + REF/32`).
+
+- A fraction that repeats soon is spurs. 1/4 from an accumulator is a sawtooth of one VCO cycle at
+  a quarter of the comparison frequency, 2π / (4·sin(π/4)) rad at the VCO before the loop filters it,
+  and the solvers give exactly that.
+- A fraction that runs for thousands of cycles is noise. It joins the loop's phase noise as its
+  own contribution, `modulator`, and matches the textbook density
+  (2π)² / (12·f_pd) · (2·sin(π·f / f_pd))^(2·(order − 1)) within 2 dB. The 24 lines that reach the VCO
+  most strongly are still listed as spurs.
+- `modulus` sets the accumulators' size. The default is the fraction's own denominator.
+- Without `sd_order` the fraction is ideal: the average frequency, and nothing else.
+
+**A real charge pump.** Three parameters of `phase_detector` (in `pfd` mode) take it away from the ideal:
+
+| Parameter | What it does |
+|---|---|
+| `mismatch_pct` | The up pump above the down pump. The detector's gain then differs for early and late edges, and that bend at zero folds a fractional-N modulator's high-frequency pattern down into the loop bandwidth, as spurs and as noise |
+| `on_time_ns` | Both pumps conduct this long every cycle (the anti-backlash pulse). With mismatch that is a charge per cycle, which the loop cancels with a pulse beside it: a reference spur of 2π·k · mismatch · I · (on time · f_pd)² at harmonic k, so it matters at high comparison frequencies |
+| `dead_zone_ps` | Timing errors smaller than this make no pulse. With nothing to hold the error outside it the loop has no gain and is reported as not locked; leakage, the loop's own noise or a fractional divider's pattern hold it out, wholly or in part |
+
+The loop's integrator forces the pump's mean output to zero, which sets the standing phase offset the
+detector sits at (`pll.tau0`), and the bend or dead zone is felt around that point. The detector's
+gain there against the ideal is `pll.kappa`. A loop filter given by `bw` is designed for that gain;
+one given by components gets a narrower loop. The lock transient uses the same characteristic.
+
+For 48.2517 × 50 MHz with a 100 kHz loop, from `examples/pll_example.py`:
+
+| Modulator | Pump | Worst fractional spur | Reference spur | Noise at 1 MHz | rms phase |
+|---|---|---|---|---|---|
+| none (ideal fraction) | ideal | none | none | −131.6 dBc/Hz | 0.16° |
+| accumulator | ideal | −23.0 dBc at 340 kHz | none | −121.8 | 0.61° |
+| MASH 1-1 | ideal | −65.9 dBc at 172.5 kHz | none | −120.0 | 0.24° |
+| MASH 1-1-1 | ideal | −92.0 dBc at 645 kHz | none | −131.0 | 0.16° |
+| MASH 1-1-1 | 5 % mismatch, 1.5 ns on | −55.8 dBc at 32.5 kHz | −168.6 dBc | −126.6 | 0.36° |
+| MASH 1-1-1 | ...and a 150 µA offset current | −92.0 dBc at 645 kHz | −132.2 dBc | −131.0 | 0.16° |
+| MASH 1-1-1 | 100 ps dead zone | −35.8 dBc at 117.5 kHz | none | −111.2 | 1.99° |
+
+The offset-current row is the usual cure, and the model shows why it works: a steady current on the
+tuning line (`leakage_na`) moves the standing offset until the whole pattern lies on one pump, clear
+of the bend, at the price of a larger reference spur.
+
+**Offset loops.** A `mixer` or `iq_mixer` in the feedback path is followed: its other input is traced
+to its own source or VCO, and the loop locks where the mixer's product, after any dividers, meets the
+reference. A VCO mixed with a 1 GHz oscillator, with the difference divided by 5 and compared with
+10 MHz, locks at 1.05 GHz, and the feedback reads `LO/5 - OFF/5`.
+
+- The loop gain is the divider's 5, not f_vco / f_pd = 105, so an offset loop gets a wide bandwidth
+  from a low divide ratio. `pll.n` is that ratio and `pll.offset` what the mixer subtracts.
+- The offset oscillator's phase noise reaches the VCO as its own contribution, by its share of the
+  VCO's frequency, through the loop's lowpass.
+- A mixer makes a sum and two differences, so there can be several lock points. The one inside the
+  VCO's range is taken, or the nearest to `f0` with a warning if more than one is. When the VCO sits
+  below the offset oscillator, the summary says that the detector's sense is reversed.
+
 **Without a loop.** A `vco` with nothing behind `tune` is an oscillator at `f0`. A `multiplier` or a
 `comb` with a bandpass makes a fixed LO from a clean reference (`examples/comb_multiplier_lo.yaml`),
 and a `divider` makes a prescaled or half-rate LO. These three take the strongest input tone as
 their carrier, and they limit: other tones near it count as its phase modulation and scale with it,
 a pair of sidebands in full and a lone one by half on each side.
 
-**What isn't modelled:** a fractional-N divider's own spurs and noise, the loop filter's resistor
-noise, charge-pump mismatch and dead zone, the pump's voltage compliance, and offset (mixer) loops.
-An unlocked loop's beat note isn't put on the spectrum; the transient shows it.
+**What isn't modelled:** the loop filter's resistor noise, the pump's voltage compliance, modulator
+dither and seeds (every accumulator starts at zero), and a fractional divider with another divider
+or a mixer between it and the detector. An unlocked loop's beat note isn't put on the spectrum; the
+transient shows it.
 
 ## Analysis in the viewers
 
@@ -512,6 +571,16 @@ locked loop under the plots (`vco: locked at 110.7 MHz (1107 × 100 kHz), loop b
 Drag the divider's `n` to retune, or the loop filter's `bw`, `phase_margin_deg` and `order` to watch
 the spurs and the phase-noise skirt move. An output wired to an input on its left, as a loop's
 feedback is, is routed round the blocks.
+
+**Flip.** Select a block and press **H**, or the **Flip** button, to draw it right to left: its
+inputs on the right and its outputs on the left, with the symbol mirrored and its lettering left
+readable. A feedback divider then sits under its loop with the signal running back the way it does.
+The netlist keeps it as `flip: true` in the block's `layout` entry, and flipping is undone like any
+edit. It changes the drawing only.
+
+**Inputs and outputs.** A port that takes a signal in is a ring, and one that drives a signal out is
+an arrowhead pointing the way the signal leaves. Both fill in when wired. Hovering names the port
+and its role.
 
 ## Comparing architectures
 
@@ -818,7 +887,8 @@ Each netlist's header lists the commands to run on it.
 | `hf_dual_conversion.yaml`, `hf_single_vs_dual.py` | An HF receiver taken straight to 455 kHz, with 0 dB image rejection, against up-conversion to 45 MHz and a second conversion, with about 80 dB |
 | `td_vs_tone.py` | A two-tone LNA test into compression in both solvers, and the VHF IF spectrum from each |
 | `vhf_noise_match.yaml` | Noise figure, `vswr` per port and against frequency, port match, and tolerances with yield |
-| `pll_synthesiser.yaml`, `pll_example.py` | The VHF receiver with its LO from a PLL synthesiser, tuned by the divide ratio; loop filter order and bandwidth against spurs, lock time and phase noise |
+| `pll_synthesiser.yaml`, `pll_example.py` | The VHF receiver with its LO from a PLL synthesiser, tuned by the divide ratio; loop filter order and bandwidth against spurs, lock time and phase noise; modulator order and the charge pump against fractional spurs |
+| `pll_fractional_n.yaml` | A 2.4 GHz fractional-N synthesiser with a MASH 1-1-1 modulator and a mismatched charge pump: fractional spurs, in all three solvers |
 | `comb_multiplier_lo.yaml` | A fixed 2 GHz LO from a 100 MHz reference: comb generator, bandpass and doubler, with the reference's noise 26 dB up |
 | `rx_superhet.yaml`, `rx_direct_conversion.yaml` | Two architectures compared in one budget table: `iq_mixer`, `adc` and anti-alias filters |
 | `vhf_cable.yaml` | A `line` between two mismatches, whose standing wave only the coherent solver shows |
@@ -841,7 +911,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 ## Tests
 
-`pytest tests` runs 452 checks. They compare against hand-calculated values:
+`pytest tests` runs 471 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add
@@ -850,6 +920,6 @@ textbook element values, and every example netlist has to simulate and settle. V
 back-end tests cover parameter discovery, edits, frequency snapping and the HTTP API.
 Phase-locked loops are checked against the textbook second-order design, the passive ladder's own
 circuit equations, Bessel sideband levels, the leakage-spur formula and the linear closed loop's
-step response.
+step response; fractional-N against the accumulator's sawtooth and the MASH noise formula.
 
 Licence: GPL-3.0-or-later.

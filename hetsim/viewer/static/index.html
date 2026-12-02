@@ -240,8 +240,9 @@ summary { transition: background 0.4s; }
         <select id="schadd" title="Add a block at the centre of the view"><option value="">+ Add block</option></select>
         <button id="schdel" title="Delete the selected block or wire (Del)" disabled>Delete</button>
         <button id="schundo" title="Undo the last netlist change (Ctrl+Z)" disabled>Undo</button>
+        <button id="schflip" title="Flip the selected block to run right to left, or back (H): for a loop's feedback path" disabled>Flip</button>
         <button id="schfit" title="Fit the schematic to the panel (F)">Fit</button>
-        <span class="hint2">drag port to port to wire · click a port to probe it · double-click a block to rename</span>
+        <span class="hint2">○ input · ▷ output · drag port to port to wire · click a port to probe it · double-click a block to rename</span>
       </div>
       <svg id="sch" tabindex="0" aria-label="schematic"></svg>
       <div id="schresize" title="drag to resize"></div>
@@ -1121,7 +1122,7 @@ const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 const snap = (v) => Math.round(v / GRID) * GRID;
 
 function portLayout(b) {
-  // inputs left, outputs right, LO on top; returns {port: {x, y, dx, dy}} relative to the block
+  // inputs left, outputs right (swapped for a flipped block), LO on top; returns {port: {x, y, dx, dy}} relative to the block
   // a source's sweep port (control, for X/Y plots in the desktop app) at the bottom
   const left = [], right = [], top = [], bottom = [];
   for (const p of b.ports) {
@@ -1132,8 +1133,9 @@ function portLayout(b) {
     else (left.length <= right.length ? left : right).push(p);
   }
   const out = {};
-  left.forEach((p, i) => { out[p] = { x: 0, y: (BH * (i + 1)) / (left.length + 1), dx: -1, dy: 0 }; });
-  right.forEach((p, i) => { out[p] = { x: BW, y: (BH * (i + 1)) / (right.length + 1), dx: 1, dy: 0 }; });
+  const [l, r] = b.flip ? [right, left] : [left, right];   // a flipped block runs right to left
+  l.forEach((p, i) => { out[p] = { x: 0, y: (BH * (i + 1)) / (l.length + 1), dx: -1, dy: 0 }; });
+  r.forEach((p, i) => { out[p] = { x: BW, y: (BH * (i + 1)) / (r.length + 1), dx: 1, dy: 0 }; });
   top.forEach((p, i) => { out[p] = { x: (BW * (i + 1)) / (top.length + 1), y: 0, dx: 0, dy: -1 }; });
   bottom.forEach((p, i) => { out[p] = { x: (BW * (i + 1)) / (bottom.length + 1), y: BH, dx: 0, dy: 1 }; });
   return out;
@@ -1176,6 +1178,24 @@ function symbol(b) {
 }
 
 const num4 = (v) => v === null || v === undefined ? "" : String(+(+v).toPrecision(6));
+
+function flipped(sym, flip) {
+  // mirror a symbol's drawing for a block that runs right to left; its lettering stays readable
+  if (!flip) return sym;
+  const texts = sym.svg.match(/<text[^>]*>.*?<\/text>/g) || [];
+  const rest = sym.svg.replace(/<text[^>]*>.*?<\/text>/g, "");
+  return { inset: { l: sym.inset.r, r: sym.inset.l, t: sym.inset.t },
+           svg: `<g transform="translate(${BW} 0) scale(-1 1)">${rest}</g>` + texts.join("") };
+}
+
+function portMark(ref, l, cls, out) {
+  // an input is a ring; an output an arrowhead pointing the way its signal leaves
+  const attrs = `class="${cls}" data-port="${esc(ref)}"`, tip = `<title>${esc(ref)} (${out ? "output" : "input"})</title>`;
+  if (!out) return `<circle ${attrs} cx="${l.x}" cy="${l.y}" r="4">${tip}</circle>`;
+  const { x, y, dx, dy } = l;
+  const pts = [[x + 7 * dx, y + 7 * dy], [x - 3 * dx - 5 * dy, y - 3 * dy + 5 * dx], [x - 3 * dx + 5 * dy, y - 3 * dy - 5 * dx]];
+  return `<path ${attrs} d="M${pts.map((p) => p.join(" ")).join(" L")} Z">${tip}</path>`;
+}
 
 function summary(b) {
   const n = (v) => (+(+v).toFixed(1)).toString();
@@ -1327,7 +1347,11 @@ function route(a, b) {
     const far = Math.abs(r.y - l.y) > BH;
     const my = far ? (r.y + l.y) / 2 + (r.y > l.y ? 8 : -8) : Math.max(r.y, l.y) + BH + 40;
     pts.push({ x: a1.x, y: my }, { x: b1.x, y: my });
-  } else if (ha && hb) { const mx = (a1.x + b1.x) / 2; pts.push({ x: mx, y: a1.y }, { x: mx, y: b1.y }); }
+  } else if (ha && hb) {
+    // two ports facing the same way (one block flipped): out past both, then back in
+    const mx = a.dx !== b.dx ? (a1.x + b1.x) / 2 : a.dx > 0 ? Math.max(a1.x, b1.x) : Math.min(a1.x, b1.x);
+    pts.push({ x: mx, y: a1.y }, { x: mx, y: b1.y });
+  }
   else if (ha) pts.push({ x: b1.x, y: a1.y });
   else if (hb) pts.push({ x: a1.x, y: b1.y });
   else { const my = (a1.y + b1.y) / 2; pts.push({ x: a1.x, y: my }, { x: b1.x, y: my }); }
@@ -1366,7 +1390,7 @@ function drawSch() {
   for (const b of sc.blocks) {
     const P = S.pos[b.name];
     if (!P) continue;
-    const sym = symbol(b), pl = portLayout(b);
+    const sym = flipped(symbol(b), b.flip), pl = portLayout(b);
     const sel = S.sel && S.sel.kind === "block" && S.sel.name === b.name;
     out.push(`<g class="blk${sel ? " sel" : ""}" data-block="${esc(b.name)}" transform="translate(${P.x} ${P.y})">`);
     out.push(`<rect x="-2" y="-2" width="${BW + 4}" height="${BH + 4}" fill="transparent"/>`);
@@ -1386,7 +1410,7 @@ function drawSch() {
       const ref = b.name + "." + p;
       const cls = ["port", wired.has(ref) ? "wired" : "", ref === S.probe ? "probe" : "",
                    SD && SD.mode === "wire" && SD.target === ref ? "hot" : ""].join(" ");
-      out.push(`<circle class="${cls}" data-port="${esc(ref)}" cx="${l.x}" cy="${l.y}" r="4"><title>${esc(ref)}</title></circle>`);
+      out.push(portMark(ref, l, cls, (b.outputs || []).includes(p)));
       if (named) {
         const [lx, ly, anchor] = l.dx < 0 ? [3, l.y - 5, "start"] : l.dx > 0 ? [BW - 3, l.y - 5, "end"] : [l.x + 5, l.y - 2, "start"];
         out.push(`<text class="plab" x="${lx}" y="${ly}" text-anchor="${anchor}">${esc(p)}</text>`);
@@ -1406,6 +1430,7 @@ function drawSch() {
   if (!sc.blocks.length) out.push(`<text class="empty" x="${w / 2}" y="${h / 2}">no blocks</text>`);
   svg.innerHTML = out.join("");
   $("schdel").disabled = !S.sel;
+  $("schflip").disabled = !(S.sel && S.sel.kind === "block");
   $("schundo").disabled = !S.undo.length;
 }
 
@@ -1447,7 +1472,7 @@ async function schOp(op, opt = {}) {
   }
   pushUndo(S.text, m.text);
   ED.msg = null;
-  if (op.op === "move") {   // only the layout changed: no need to re-simulate
+  if (op.op === "move" || op.op === "flip") {   // only the layout changed: no need to re-simulate
     S.model.schematic = m.schematic;
     S.model.text = S.text = m.text;
     $("src").value = m.text;
@@ -1468,6 +1493,10 @@ async function undo() {
   const m = await r.json();
   if (m.error) { showMsgs([["err", "undo failed: " + m.error]]); return; }
   loadModel(m, { keep: true });
+}
+
+function flipSelected() {
+  if (S.sel && S.sel.kind === "block") schOp({ op: "flip", block: S.sel.name });
 }
 
 function deleteSelected() {
@@ -1582,6 +1611,7 @@ function hookSch() {
     else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelected(); }
     else if (e.key === "Escape") { S.sel = null; drawSch(); }
     else if (e.key === "f" || e.key === "F") fitSch();
+    else if (e.key === "h" || e.key === "H") flipSelected();
   });
   $("schadd").addEventListener("change", () => {
     const type = $("schadd").value;
@@ -1595,6 +1625,7 @@ function hookSch() {
   $("schdel").addEventListener("click", deleteSelected);
   $("schundo").addEventListener("click", undo);
   $("schfit").addEventListener("click", fitSch);
+  $("schflip").addEventListener("click", flipSelected);
   $("schtoggle").addEventListener("click", () => {
     const on = $("plots").classList.toggle("nosch") === false;
     $("schtoggle").classList.toggle("on", on);

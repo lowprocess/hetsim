@@ -156,8 +156,9 @@ class VCO(Block):
                 j0 *= abs(jv(0, k * beta))
             s.add(cv, cf, p + 20 * math.log10(max(j0, 1e-12)), phase=k * phase0)
             for m, beta in mods:
+                others = j0 / max(abs(jv(0, k * beta)), 1e-12)     # the other tones' modulation takes from this one's too
                 for n in range(1, min(int(k * beta) + 4, FM_SIDEBANDS) + 1):
-                    a = abs(jv(n, k * beta))
+                    a = abs(jv(n, k * beta)) * others
                     if a <= 0 or p + 20 * math.log10(a) < floor:
                         continue
                     lvl = p + 20 * math.log10(a)
@@ -193,18 +194,28 @@ class PhaseDetector(Block):
         noise_floor_dbc_hz   the detector's phase-noise floor normalised to 1 Hz (a synthesiser chip's
                              'figure of merit', around -220). In the loop bandwidth the output has this
                              + 10 log(comparison frequency) + 20 log(N)
+        mismatch_pct         (pfd) how far the up pump's current is above the down pump's. It bends the
+                             detector's characteristic at zero, which folds a fractional-N divider's
+                             noise into spurs, and with on_time_ns makes a reference spur
+        on_time_ns           (pfd) how long both pumps conduct every cycle: the anti-backlash pulse
+        dead_zone_ps         (pfd) timing errors smaller than this make no pulse. Without something to
+                             hold the error outside it (leakage, a fractional divider, noise) the
+                             loop has no gain
 
-    At `out`: for pfd, the leakage ripple at the comparison frequency and its harmonics; for mixer, the
-    sum frequency at kd volts, and the beat note while the loop is out of lock.
+    At `out`: for pfd, the ripple at the comparison frequency and its harmonics (leakage, and mismatch
+    over the on time), and below it the lines a fractional-N divider makes (see hetsim.fracn); for
+    mixer, the sum frequency at kd volts, and the beat note while the loop is out of lock.
     """
     ports = ("ref", "fb", "out")
     default_in = "ref"
     default_out = "out"
     ripple_harmonics = 3
 
-    def __init__(self, mode="pfd", icp_ma=1.0, kd=0.5, leakage_na=None, noise_floor_dbc_hz=None, vswr=None):
+    def __init__(self, mode="pfd", icp_ma=1.0, kd=0.5, leakage_na=None, noise_floor_dbc_hz=None, mismatch_pct=None,
+                 on_time_ns=None, dead_zone_ps=None, vswr=None):
         super().__init__(mode=mode, icp_ma=icp_ma, kd=kd, leakage_na=leakage_na,
-                         noise_floor_dbc_hz=noise_floor_dbc_hz, vswr=vswr)
+                         noise_floor_dbc_hz=noise_floor_dbc_hz, mismatch_pct=mismatch_pct, on_time_ns=on_time_ns,
+                         dead_zone_ps=dead_zone_ps, vswr=vswr)
         if mode not in PD_MODES:
             raise ValueError(f"phase detector mode must be one of {PD_MODES}, not {mode!r}")
         self.mode = mode
@@ -214,6 +225,18 @@ class PhaseDetector(Block):
             raise ValueError("icp_ma and kd must be positive")
         self.leak = float(leakage_na) * 1e-9 if leakage_na is not None else 0.0
         self.pn_floor = parse_db(noise_floor_dbc_hz) if noise_floor_dbc_hz is not None else None
+        self.mismatch = float(mismatch_pct) / 100 if mismatch_pct is not None else 0.0
+        self.on_time = float(on_time_ns) * 1e-9 if on_time_ns is not None else 0.0
+        self.dead_zone = float(dead_zone_ps) * 1e-12 if dead_zone_ps is not None else 0.0
+        if abs(self.mismatch) >= 2 or self.on_time < 0 or self.dead_zone < 0:
+            raise ValueError("mismatch_pct must be under 200, and on_time_ns and dead_zone_ps can't be negative")
+        self.drive = []       # [(fraction of the comparison frequency, peak amps)]: set by hetsim.pll for a locked loop
+        self.grid_lines = []  # ...their frequencies, where few enough to put on the time-domain grid
+
+    @property
+    def real(self) -> bool:
+        """Whether the pump is anything but ideal: mismatched, with a dead zone or an on time."""
+        return self.mode == "pfd" and bool(self.mismatch or self.dead_zone or self.on_time)
 
     @property
     def gain(self) -> float:
@@ -222,18 +245,24 @@ class PhaseDetector(Block):
 
     def ripple(self, f_pd: float) -> list[tuple[float, float]]:
         """What a locked detector puts on the tuning line besides DC: [(frequency, peak amps or volts)]."""
-        if self.mode == "pfd":   # narrow pulses of mean current `leak`: every harmonic has twice the mean
-            return [(k * f_pd, 2 * self.leak) for k in range(1, self.ripple_harmonics + 1)] if self.leak else []
-        return [(2 * f_pd, self.kd_v)]
+        if self.mode != "pfd":
+            return [(2 * f_pd, self.kd_v)]
+        # The pump makes up the leakage with a narrow pulse each cycle: every harmonic has twice the mean.
+        # Mismatch over the on time puts in a charge the loop cancels with an opposite pulse right beside it:
+        # a doublet, whose harmonic k is 2 pi k * mismatch * icp * (on time * f_pd)^2, in quadrature with the first
+        doublet = 2 * math.pi * abs(self.mismatch) * self.icp * (self.on_time * f_pd) ** 2
+        out = [(k * f_pd, math.hypot(2 * self.leak, k * doublet)) for k in range(1, self.ripple_harmonics + 1)]
+        return [(f, a) for f, a in out if a > 0]
 
     def respond(self, incident, ctx):
         out = Spectrum()
         r, f = incident["ref"].strongest(1), incident["fb"].strongest(1)
         if self.mode == "pfd":
-            if r and self.leak:
-                p = wave_dbm(2 * self.leak * Z0)
-                for k in range(1, self.ripple_harmonics + 1):
-                    out.add(vec_comb(r[0].vec, k, (), 0), k * r[0].freq, p, phase=k * r[0].phase)
+            if r:
+                for k, (fk, a) in enumerate(self.ripple(r[0].freq), start=1):
+                    out.add(vec_comb(r[0].vec, round(fk / r[0].freq), (), 0), fk, wave_dbm(a * Z0), phase=k * r[0].phase)
+                for part, a in self.drive:       # a fractional-N divider's lines, below the comparison frequency
+                    out.add(vec_scale(r[0].vec, part), r[0].freq * float(part), wave_dbm(a * Z0))
         elif r and f:
             r, f = r[0], f[0]
             p = wave_dbm(self.kd_v)
@@ -525,8 +554,12 @@ def square_harmonic_db(k: int, duty: float) -> float:
 class Divider(_PhaseScaler):
     """Clock divider (prescaler, counter): the strongest tone at `in` comes out at 1/n of its frequency.
 
-        n              divide ratio. A fraction (100.25) stands for a fractional-N divider's average;
-                       its own spurs and noise aren't modelled
+        n              divide ratio. A fraction (100.25) is a fractional-N divider's average
+        sd_order       the sigma-delta modulator that makes the fraction: 1 for a plain accumulator,
+                       2 or 3 for MASH 1-1 and 1-1-1. In a loop this gives the divider its spurs and
+                       noise (see hetsim.fracn). Without it the fraction is ideal: the average alone
+        modulus        the accumulators' size (default: the fraction's own denominator). A larger one,
+                       holding the same fraction, makes the pattern longer and so more like noise
         power_dbm      output level of the fundamental
         duty           duty cycle of the output: 0.5 has odd harmonics only
         max_harmonic   highest output harmonic generated; 1 gives a sine
@@ -536,8 +569,9 @@ class Divider(_PhaseScaler):
     same offset, 20 log(n) lower.
     """
 
-    def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, vswr=None):
-        super().__init__(n=n, power_dbm=power_dbm, duty=duty, max_harmonic=max_harmonic, vswr=vswr)
+    def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, sd_order=None, modulus=None, vswr=None):
+        super().__init__(n=n, power_dbm=power_dbm, duty=duty, max_harmonic=max_harmonic, sd_order=sd_order,
+                         modulus=modulus, vswr=vswr)
         try:
             self.n = Fraction(str(n)).limit_denominator(1 << 20)
         except (ValueError, ZeroDivisionError):
@@ -551,6 +585,23 @@ class Divider(_PhaseScaler):
             raise ValueError("duty must be between 0 and 1")
         self.max_harmonic = _whole(max_harmonic, "max_harmonic")
         self.side_ks = (1,)
+        self.sd_order = _whole(sd_order, "sd_order") if sd_order is not None else None
+        if self.sd_order is not None and self.sd_order > 3:
+            raise ValueError("sd_order is 1, 2 or 3")
+        self.modulus = _whole(modulus, "modulus", 2) if modulus is not None else None
+        if self.modulus is not None and ((self.n % 1) * self.modulus).denominator != 1:
+            raise ValueError(f"a modulus of {self.modulus} can't make the fraction {self.n % 1} of n = {n}")
+
+    def timing_error(self):
+        """(error in input cycles of each output edge, whether the pattern repeats) from the modulator, or
+        None for an integer ratio or an ideal fraction."""
+        if self.sd_order is None or self.n.denominator == 1:
+            return None
+        from ..fracn import modulator_sequence
+        key = (self.n, self.sd_order, self.modulus)
+        if getattr(self, "_seq_key", None) != key:
+            self._seq_key, self._seq = key, modulator_sequence(self.n % 1, self.sd_order, self.modulus)
+        return self._seq
 
     def lines(self, carrier_dbm):
         return [(k, self.power + square_harmonic_db(k, self.duty)) for k in range(1, self.max_harmonic + 1)]

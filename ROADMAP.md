@@ -67,10 +67,13 @@ In priority order:
 
 - **The lock transient is averaged.** It is a phase-domain model with the detector's output averaged over each time step. It has no ripple inside a reference cycle, and no sampling effects, so a loop wider than a tenth of the comparison frequency is less stable than it shows. Such a loop gets a warning.
 - **An unlocked loop is shown free-running.** The beat note that pulls a real VCO about isn't put on the spectrum. `PLL.transient()` shows it.
-- **Fractional-N.** A fractional divide ratio gives the average frequency only. There are no fractional spurs and no sigma-delta noise.
-- **Detector and pump.** There is no charge-pump mismatch, dead zone or voltage compliance, and the leakage ripple is a train of narrow pulses with equal harmonics. The reference spurs come from `leakage_na` alone.
+- **Fractional-N modulators start from zero.** The accumulators have no seed and no dither, so a simple fraction gives the short pattern, and the strong spurs, that an undithered part gives. A larger `modulus` holding the same fraction lengthens the pattern. Only MASH orders 1 to 3 are modelled, with one fractional divider per loop and nothing changing its frequency before the detector.
+- **Fractional lines kept as spurs.** A long pattern has thousands of lines. The 24 that reach the VCO most strongly are spurs and the rest are a noise density, so a line just outside that set shows as noise.
+- **Fractional noise is averaged per cycle.** The modulator's pattern is taken as one charge per comparison cycle, so only what lies below half the comparison frequency is modelled.
+- **Detector and pump.** Mismatch is one figure for the two pumps, with no dependence on the tuning voltage, and there is no voltage compliance. A dead zone is a hard one. The pump's pulses are narrow, with equal harmonics.
+- **A dead zone's effect on noise is a gain.** The loop is analysed with the detector's mean gain across the dead zone. The limit cycle a real loop falls into there shows in `PLL.transient()`, not in the spectrum.
 - **Noise sources.** The loop filter's resistors and the dividers add no noise. The detector's floor is flat, with no flicker corner.
-- **Loop topology.** The feedback and reference paths may hold dividers, multipliers, filters, amplifiers, pads and splitters. A mixer in the feedback path (an offset loop) isn't followed, and that VCO free-runs with a warning.
+- **Loop topology.** The feedback and reference paths may hold dividers, multipliers, filters, amplifiers, pads, splitters and mixers. Only a mixer's `if` port is followed as an output, and the detector's polarity isn't checked: a loop on the reversed side is assumed to have its inputs swapped.
 - **Designed filters above order 2 have no component values.** A filter given by `bw` and `phase_margin_deg` lists its passive network for orders 1 and 2. For orders 3 and 4 it gives the zero and poles only.
 - **Divider, multiplier and comb take one carrier.** The strongest input tone is the carrier, and other tones within half its frequency are its phase modulation. The power solver adds a pair of sidebands as phase modulation, which overstates an amplitude-modulated pair.
 - **Product order of a fraction.** `LO/369` counts as order 1 although it is the third harmonic of `LO/1107`, because fractions are kept in lowest terms.

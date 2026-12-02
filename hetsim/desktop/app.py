@@ -233,11 +233,14 @@ class MainWindow(QMainWindow):
         self.dele.setToolTip("Delete the selected block or wire (Del)")
         self.undo_btn = QPushButton("Undo")
         self.undo_btn.setToolTip("Undo the last netlist change (Ctrl+Z)")
+        self.flip_btn = QPushButton("Flip")
+        self.flip_btn.setToolTip("Flip the selected block to run right to left, or back (H): for a loop's feedback path")
         fit = QPushButton("Fit")
         fit.setToolTip("Fit the schematic to the panel (F)")
-        hint = QLabel("drag port to port to wire · click a port to probe it · double-click a block to rename")
+        hint = QLabel("○ input · ▷ output · drag port to port to wire · click a port to probe it · "
+                      "double-click a block to rename")
         hint.setStyleSheet("color: gray; font-size: 11px")
-        for w in (self.add, self.dele, self.undo_btn, fit):
+        for w in (self.add, self.dele, self.undo_btn, self.flip_btn, fit):
             sbar.addWidget(w)
         sbar.addStretch(1)
         sbar.addWidget(hint)
@@ -250,6 +253,7 @@ class MainWindow(QMainWindow):
         self.panel.blockChosen.connect(self.sch.select_block)
         self.sch.undoRequested.connect(self.do_undo)
         self.dele.clicked.connect(self.sch.delete_selected)
+        self.flip_btn.clicked.connect(self.sch.flip_selected)
         self.undo_btn.clicked.connect(self.do_undo)
         fit.clicked.connect(self.sch.fit)
         right.addWidget(self.sch_panel)
@@ -682,9 +686,12 @@ class MainWindow(QMainWindow):
             self.sch.load(self.info["schematic"], self.info["groups"], self.probe, self.vs.incident)
             return
         self._push_undo(before, info["text"])
-        if op["op"] == "move":   # only the layout changed: no need to re-simulate
+        if op["op"] in ("move", "flip"):   # only the layout changed: no need to re-simulate
             self.info["schematic"], self.info["text"] = info["schematic"], info["text"]
             self.editor.load(info["text"], info["file"], info["can_save"])
+            if op["op"] == "flip":
+                self.sch.load(info["schematic"], self.info["groups"], self.probe, self.vs.incident)
+                self.sch.select_block(op["block"])
             self.undo_btn.setEnabled(True)
             return
         self.load_model(info, keep=True, renames={op["block"]: op["to"]} if op["op"] == "rename" else {})

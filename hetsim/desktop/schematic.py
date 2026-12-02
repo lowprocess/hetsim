@@ -2,7 +2,7 @@
 
 Same operations as the browser viewer: drag a block to move it, drag from port to port to
 wire, click a port to probe it, click a block to open its parameters, Del deletes the
-selection, double-click renames, wheel zooms, F fits. Every edit is a ViewerModel.edit()
+selection, H flips a block to run right to left, double-click renames, wheel zooms, F fits. Every edit is a ViewerModel.edit()
 operation, emitted as `op` for the window to apply.
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QBrush, QFont, QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPen
+from PySide6.QtGui import QBrush, QFont, QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
 from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem, QGraphicsScene,
                                QGraphicsView, QInputDialog)
 
@@ -239,15 +239,16 @@ def details(b: dict, groups: list, readings: dict | None = None) -> list[str]:
 
 
 class PortItem(QGraphicsEllipseItem):
-    """A port: a circle for RF, a diamond for a control port (X/Y plot wiring)."""
+    """A port: a ring for an input, an arrowhead pointing the way the signal leaves for an output, a
+    diamond for a control port (X/Y plot wiring)."""
 
-    def __init__(self, view: "SchematicView", ref: str, pos, parent, control: bool = False):
+    def __init__(self, view: "SchematicView", ref: str, pos, parent, control: bool = False, output: bool = False):
         super().__init__(-4, -4, 8, 8, parent)
-        self.view, self.ref, self.dir, self.control = view, ref, pos[2:], control
+        self.view, self.ref, self.dir, self.control, self.output = view, ref, pos[2:], control, output
         self.setPos(pos[0], pos[1])
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setToolTip(ref)
+        self.setToolTip(ref if control else f"{ref} ({'output' if output else 'input'})")
         self.setZValue(2)
         self.hot = False
         self.style()
@@ -259,11 +260,28 @@ class PortItem(QGraphicsEllipseItem):
         self.setPen(QPen(col, 1.5))
         self.setBrush(QBrush(col if (probe or wired or self.hot) else theme.c("surface-2")))
 
+    def boundingRect(self):
+        return QRectF(-8, -8, 16, 16)
+
+    def shape(self):
+        p = QPainterPath()
+        p.addEllipse(QPointF(0, 0), 7, 7)
+        return p
+
     def paint(self, qp, opt, widget=None):
-        if not self.control:
+        if not self.control and not self.output:
             return super().paint(qp, opt, widget)
         qp.setPen(self.pen())
         qp.setBrush(self.brush())
+        if not self.control:
+            dx, dy = self.dir
+            d = QPainterPath()
+            d.moveTo(7 * dx, 7 * dy)
+            d.lineTo(-3 * dx - 5 * dy, -3 * dy + 5 * dx)
+            d.lineTo(-3 * dx + 5 * dy, -3 * dy - 5 * dx)
+            d.closeSubpath()
+            qp.drawPath(d)
+            return
         d = QPainterPath()
         d.moveTo(0, -5)
         d.lineTo(5, 0)
@@ -302,10 +320,11 @@ class BlockItem(QGraphicsItem):
         self.setCursor(Qt.CursorShape.SizeAllCursor)
         self.setZValue(1)
         self.ports = {}
-        self.layout = port_layout(b["ports"])
-        controls = set(b.get("controls", []))
+        self.flip = bool(b.get("flip"))
+        self.layout = port_layout(b["ports"], self.flip)
+        controls, outputs = set(b.get("controls", [])), set(b.get("outputs", []))
         for p, pos in self.layout.items():
-            self.ports[p] = PortItem(view, f"{self.name}.{p}", pos, self, p in controls)
+            self.ports[p] = PortItem(view, f"{self.name}.{p}", pos, self, p in controls, p in outputs)
         self.start = None
         self.font_b, self.font_s = QFont(), QFont()
         self.font_b.setPixelSize(12)
@@ -324,6 +343,10 @@ class BlockItem(QGraphicsItem):
         # the one parameter a symbol shows: a filter's response, a detector's type, a divide or multiply ratio
         key = {"phase_detector": "mode", "divider": "n", "multiplier": "n"}.get(self.b["type"], "response")
         body, glyph, text, inset = symbol(self.b["type"], _param_of(self.view.groups, self.name, key))
+        if self.flip:      # runs right to left: the drawing mirrored, the lettering not
+            mirror = QTransform(-1, 0, 0, 1, BW, 0)
+            body, glyph = mirror.map(body), mirror.map(glyph)
+            inset = {**inset, "l": inset["r"], "r": inset["l"]}
         sel = self.isSelected()
         line = theme.c("accent") if sel else theme.c("text-secondary")
         lead = QPainterPath()
@@ -480,9 +503,10 @@ class SchematicView(QGraphicsView):
     def load(self, sc: dict, groups: list, probe: str, incident: bool, fit: bool = False):
         self.sc, self.groups, self.probe, self.incident = sc, groups, probe, incident
         lay = sc.get("layout") or {}
-        missing = [b for b in sc["blocks"] if b["name"] not in lay]
+        placed = {n for n, l in lay.items() if isinstance(l, dict) and "x" in l and "y" in l}   # an entry may only flip
+        missing = [b for b in sc["blocks"] if b["name"] not in placed]
         auto = auto_layout(sc["blocks"], sc["wires"]) if missing else {}
-        self.pos = {b["name"]: (float(lay[b["name"]]["x"]), float(lay[b["name"]]["y"])) if b["name"] in lay
+        self.pos = {b["name"]: (float(lay[b["name"]]["x"]), float(lay[b["name"]]["y"])) if b["name"] in placed
                     else auto[b["name"]] for b in sc["blocks"]}
         self.rebuild()
         if fit:
@@ -609,6 +633,13 @@ class SchematicView(QGraphicsView):
         if tgt is not None:
             self.op.emit({"op": "connect", "a": src.ref, "b": tgt.ref})
 
+    def flip_selected(self):
+        """Turn the selected block to run right to left, or back."""
+        for it in self.scene_.selectedItems():
+            if isinstance(it, BlockItem):
+                self.op.emit({"op": "flip", "block": it.name})
+                return
+
     def delete_selected(self):
         for it in self.scene_.selectedItems():
             if isinstance(it, BlockItem):
@@ -637,6 +668,8 @@ class SchematicView(QGraphicsView):
             self.delete_selected()
         elif e.matches(QKeySequence.StandardKey.Undo):
             self.undoRequested.emit()
+        elif e.key() == Qt.Key.Key_H:
+            self.flip_selected()
         elif e.key() == Qt.Key.Key_F:
             self.fit()
         elif e.key() == Qt.Key.Key_Escape:

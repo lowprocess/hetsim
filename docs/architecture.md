@@ -10,6 +10,7 @@
 | `hetsim/coherent.py` | The coherent tone solver, with its direct network solve |
 | `hetsim/td/` | The time-domain solver and its block models |
 | `hetsim/pll.py` | Phase-locked loops: finding them, where they lock, stability, noise, the lock transient |
+| `hetsim/fracn.py` | Fractional-N modulators and the charge pump as it is: the lines and noise they put on the tuning line |
 | `hetsim/analysis.py` | Response search, band sweeps, phase noise |
 | `hetsim/smallsignal.py` | Noise figure and port match |
 | `hetsim/budget.py` | The receiver budget and parameter sweeps, built on the small-signal trace |
@@ -69,6 +70,15 @@ noise. The solvers then run as for any circuit, with no feedback left to iterate
   volts across the reference impedance.
 - The VCO turns what arrives at `tune` into FM, multiplied by 1 / (1 + L), the closed loop's answer
   to a disturbance on the tuning line.
+
+Tracing gives each detector input as coefficients of its origins' frequencies, so a mixer on the way
+simply adds a second origin, and one answer per product it makes. The lock point solves
+coefficient × f_vco + the rest = the reference side.
+
+A fractional-N divider's modulator is run cycle by cycle (`fracn.modulator_sequence`), and its timing
+error is put through the pump's characteristic at the standing offset where the pump's mean output is
+zero (`fracn.detector_drive`). What comes out is current on the tuning line: lines, which the detector
+emits like its reference ripple, and a noise density, which joins the loop's phase noise.
 
 Detuning a tone to trace its phase noise must not move the loops with it, so `phase_noise_skirts`
 holds the VCOs (`analysis.held_vcos`), in worker processes too.

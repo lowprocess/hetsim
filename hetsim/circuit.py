@@ -196,13 +196,14 @@ class Circuit:
 
     def grid_freqs(self) -> list[float]:
         """Frequencies the time-domain grid must hold: every tone made (source tones, VCOs where they lock),
-        ADC sample rates, and the outputs of dividers as of the last solve."""
+        ADC sample rates, the outputs of dividers as of the last solve, and a short fractional-N pattern's lines."""
         out = []
         for b in self.blocks.values():
             out += [t.freq for t in getattr(b, "tones", [])]
             for extra in (getattr(b, "sample_rate", None), getattr(b, "f_out", None)):
                 if extra:
                     out.append(extra)
+            out += getattr(b, "grid_lines", [])       # a fractional-N divider's lines, on the tuning line
         return out
 
     def _simulate_power(self, st: Settings) -> "Result":

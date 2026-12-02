@@ -80,6 +80,7 @@ python -m hetsim pll examples/pll_synthesiser.yaml --noise
 python -m hetsim pll examples/pll_synthesiser.yaml --from 98.7MHz --plot pll.png
 python -m hetsim run examples/pll_synthesiser.yaml -p split.a --min-dbm -120
 python -m hetsim run examples/comb_multiplier_lo.yaml -p x2.out --min-dbm -100     # comb, bandpass and doubler
+python -m hetsim pll examples/pll_fractional_n.yaml --noise                        # fractional-N, with a real charge pump
 
 # two architectures side by side
 python -m hetsim budget examples/rx_superhet.yaml examples/rx_direct_conversion.yaml --tone RF --bw 200kHz --offset 1MHz

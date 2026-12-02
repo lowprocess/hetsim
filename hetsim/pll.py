@@ -52,39 +52,72 @@ def _ref(port) -> str:
     return f"{port[0]}.{port[1]}"
 
 
+MAX_PATHS = 32      # lock points considered when mixers on the way branch into sums and differences
+
+
+def trace_paths(circuit, port, _seen=frozenset()) -> list[tuple[dict, tuple]]:
+    """Follow the signal arriving at an input port back to the sources and VCOs that make it.
+
+    Each answer is ({origin block: coefficient}, blocks passed): the frequency arriving is the sum of
+    coefficient x that origin's frequency. Dividers and multipliers scale the coefficients. A mixer on
+    the way has two origins, and its output may be either difference or the sum, so it gives one
+    answer for each (an iq_mixer only the sideband it keeps)."""
+    drv = circuit.wires.get(port)
+    if drv is None:
+        raise PLLError(f"{_ref(port)} isn't connected")
+    if drv in _seen:
+        raise PLLError(f"the path into {_ref(port)} goes round in a circle")
+    seen = _seen | {drv}
+    name, p = drv
+    b = circuit.blocks[name]
+    if b.kind in ("source", "vco"):
+        if p != "out":
+            raise PLLError(f"{_ref(drv)} isn't an output")
+        return [({name: Fraction(1)}, ())]
+    if b.kind == "splitter":
+        if p == "sum":
+            raise PLLError(f"{name} combines two signals; which one the loop follows isn't defined")
+        return [(form, passed + (name,)) for form, passed in trace_paths(circuit, (name, "sum"), seen)]
+    if "lo" in b.ports and "rf" in b.ports:           # a mixer: the offset in an offset loop
+        if p != "if":
+            raise PLLError(f"can't follow a signal back through {_ref(drv)}: only a mixer's if port, as an output")
+        signs = {"upper": [(-1, 1)], "lower": [(1, -1)]}.get(getattr(b, "sideband", None), [(1, -1), (-1, 1), (1, 1)])
+        out = []
+        for lo_form, lo_passed in trace_paths(circuit, (name, "lo"), seen):
+            for rf_form, rf_passed in trace_paths(circuit, (name, "rf"), seen):
+                for k_lo, k_rf in signs:
+                    form = {o: k_lo * c for o, c in lo_form.items()}
+                    for o, c in rf_form.items():
+                        form[o] = form.get(o, 0) + k_rf * c
+                    form = {o: c for o, c in form.items() if c}
+                    if form and all(form != f for f, _ in out):
+                        out.append((form, lo_passed + rf_passed + (name,)))
+        if len(out) > MAX_PATHS:
+            raise PLLError(f"too many mixers on the way into {_ref(port)} to tell which product the loop follows")
+        return out
+    if p != "out" or "in" not in b.ports:
+        raise PLLError(f"can't follow a signal back through {_ref(drv)} ({b.kind})")
+    if b.kind == "divider":
+        scale = 1 / b.n
+    elif b.kind == "multiplier":
+        scale = Fraction(b.n)
+    elif (b.kind == "amplifier" or isinstance(b, TwoPort)) and b.kind != "loop_filter":
+        scale = Fraction(1)
+    else:
+        raise PLLError(f"can't follow a signal back through {name} ({b.kind}): the loop model knows wires, filters, "
+                       "amplifiers, attenuators, splitters, dividers, multipliers and mixers")
+    return [({o: c * scale for o, c in form.items()}, passed + (name,))
+            for form, passed in trace_paths(circuit, (name, "in"), seen)]
+
+
 def trace_origin(circuit, port) -> tuple[str, Fraction, list[str]]:
-    """Follow the signal arriving at an input port back to the source or VCO that makes it.
-    Returns (block name, frequency here / frequency there, blocks passed through)."""
-    ratio, passed, seen = Fraction(1), [], set()
-    while True:
-        drv = circuit.wires.get(port)
-        if drv is None:
-            raise PLLError(f"{_ref(port)} isn't connected")
-        if drv in seen:
-            raise PLLError(f"the path into {_ref(port)} goes round in a circle")
-        seen.add(drv)
-        name, p = drv
-        b = circuit.blocks[name]
-        if b.kind in ("source", "vco"):
-            if p != "out":
-                raise PLLError(f"{_ref(drv)} isn't an output")
-            return name, ratio, passed
-        passed.append(name)
-        if b.kind == "splitter":
-            if p == "sum":
-                raise PLLError(f"{name} combines two signals; which one the loop follows isn't defined")
-            port = (name, "sum")
-            continue
-        if p != "out" or "in" not in b.ports:
-            raise PLLError(f"can't follow a signal back through {_ref(drv)} ({b.kind})")
-        if b.kind == "divider":
-            ratio /= b.n
-        elif b.kind == "multiplier":
-            ratio *= b.n
-        elif not (b.kind == "amplifier" or isinstance(b, TwoPort)) or b.kind == "loop_filter":
-            raise PLLError(f"can't follow a signal back through {name} ({b.kind}): the loop model knows wires, "
-                           "filters, amplifiers, attenuators, splitters, dividers and multipliers")
-        port = (name, "in")
+    """The single source or VCO behind an input port: (block name, frequency here / frequency there, blocks
+    passed through). Raises PLLError where a mixer makes that more than one."""
+    paths = trace_paths(circuit, port)
+    if len(paths) != 1 or len(paths[0][0]) != 1:
+        raise PLLError(f"the signal into {_ref(port)} comes through a mixer: it has more than one origin")
+    (origin, ratio), = paths[0][0].items()
+    return origin, ratio, list(paths[0][1])
 
 
 def trace_tune(circuit, vco: str):
@@ -159,10 +192,19 @@ class PLL:
     ref_tone: str | None = None      # ...and its tone
     f_ref: float = 0.0
     f_pd: float = 0.0                # comparison frequency
-    n: float = 1.0                   # f_vco / f_pd
+    n: float = 1.0                   # VCO Hz per Hz at the detector: f_vco / f_pd, but for an offset loop
     r: float = 1.0                   # f_ref / f_pd
+    offset: float = 0.0              # what the feedback path adds besides the VCO, at the detector, Hz (a mixer's other input)
+    inverted: bool = False           # the feedback frequency falls as the VCO rises (a high-side offset)
+    feedback: dict = field(default_factory=dict)   # {origin block: coefficient} of the frequency fed back
+    modulator: str = ""              # the fractional-N divider's modulator, in words
+    kappa: float = 1.0               # the detector's gain at its operating point, against the ideal
+    tau0: float = 0.0                # static phase offset at the detector, seconds
+    pump: tuple = (0.0, 0.0, 0.0)    # the charge pump as it is: (mismatch, dead zone s, standing current A)
+    feedback_text: str = ""          # an offset loop's feedback, in words
     mode: str = "pfd"
-    kd: float = 0.0                  # A/rad (pfd) or V/rad (mixer)
+    kd: float = 0.0                  # A/rad (pfd) or V/rad (mixer), at the detector's operating point
+    kd0: float = 0.0                 # ...of the ideal detector
     kv: float = 0.0                  # Hz/V
     path_gain: float = 1.0
     zpk: tuple | None = None         # the loop filter: zeros, poles (rad/s), gain; None: a plain wire
@@ -239,7 +281,7 @@ class PLL:
             v = a * self.path_gain * abs(self.filter_response(f)[0])
             beta = v * self.kv / f * (abs(self.error(f)) if self.locked else 1.0)
             if beta > 0:
-                out.append((f, 20 * math.log10(beta / 2) if beta < 0.5 else 20 * math.log10(abs(_j1(beta)) + 1e-30)))
+                out.append((f, 20 * math.log10(abs(_j1(beta)) / max(abs(_j0(beta)), 1e-9) + 1e-30)))   # against the carrier left
         return out
 
     def phase_noise(self, offset: float, part: str = "total") -> float | None:
@@ -268,7 +310,8 @@ class PLL:
     def transient(self, start=None, duration=None, points: int = 2000, phase: float = 0.0) -> Transient:
         """Lock acquisition from the VCO sitting at `start` Hz (default: its free-running frequency), with
         the loop filter settled there, to the lock frequency. duration defaults to 30 / loop bandwidth;
-        phase is the detector's phase error at t = 0, radians."""
+        phase is the detector's phase error at t = 0, radians, beyond the standing error a leaking or
+        mismatched pump holds. The pump's mismatch and dead zone are in the detector's characteristic."""
         from scipy.linalg import expm
         from scipy.signal import zpk2ss
         if self.target is None or self.detector is None:
@@ -305,24 +348,32 @@ class PLL:
         c0, d0 = (c[0] if ns else np.zeros(0)), float(d[0, 0])
         two_pi = 2 * math.pi
         pfd = self.mode == "pfd"
-        kd_full = self.kd * two_pi if pfd else self.kd       # pump current, or volts at 90 degrees of error
-        f_pd, n, kv, f0, v0 = self.f_pd, self.n, self.kv, self.f0, self.v0
+        kd_full = self.kd0 * two_pi if pfd else self.kd      # pump current, or volts at 90 degrees of error
+        n, kv, f0, v0, target = self.n, self.kv, self.f0, self.v0, self.target
+        mismatch, dz, standing = self.pump
+        dz *= self.f_pd                 # the dead zone, in cycles
         lo = -math.inf if self.fmin is None else self.fmin
         hi = math.inf if self.fmax is None else self.fmax
 
         def mean_drive(e0, e1):
             """The detector's output averaged while the error moves from e0 to e1."""
-            if abs(e1 - e0) < 1e-9:
-                return kd_full * (_saw(e0) if pfd else math.sin(e0))
-            if pfd:
-                return kd_full * (_saw_int(e1) - _saw_int(e0)) / (e1 - e0)
-            return kd_full * (math.cos(e0) - math.cos(e1)) / (e1 - e0)
+            if not pfd:
+                return kd_full * (math.sin(e0) if abs(e1 - e0) < 1e-9 else (math.cos(e0) - math.cos(e1)) / (e1 - e0))
+            x0, x1 = e0 / two_pi, e1 / two_pi
+            if abs(x1 - x0) < 1e-9:
+                part = _pump(x0, dz, mismatch)
+            else:
+                part = (_pump_int(x1, dz, mismatch) - _pump_int(x0, dz, mismatch)) / (x1 - x0)
+            return kd_full * part + standing
 
         def vco_freq(x_, u):
             v = g * (float(c0 @ x_) + d0 * u) if ns else g * d0 * u
             return min(max(f0 + kv * (v - v0), lo), hi), v
 
         err = float(phase)
+        if pfd and standing:      # start where the settled loop sits: the pump making up its standing current
+            need = -standing / kd_full
+            err += two_pi * math.copysign(dz + abs(need) / (1 + math.copysign(mismatch / 2, need)), need)
         ts = np.linspace(0.0, t_end, steps + 1)
         fs, vs, es = np.empty(steps + 1), np.empty(steps + 1), np.empty(steps + 1)
         if ns:
@@ -332,13 +383,13 @@ class PLL:
         fs[0], vs[0], es[0] = f_now, v_now, err
         for i in range(1, steps + 1):
             for _ in range(sub):
-                w0 = two_pi * (f_pd - f_now / n)
+                w0 = two_pi * (target - f_now) / n
                 # predictor: the error's rate from where the VCO is; corrector: the mean of that and where it gets to
                 e1 = err + w0 * h
                 u = mean_drive(err, e1)
                 xp = ad @ x + bd * u if ns else x
                 fp, _ = vco_freq(xp, u)
-                e1 = err + (w0 + two_pi * (f_pd - fp / n)) * h / 2
+                e1 = err + (w0 + two_pi * (target - fp) / n) * h / 2
                 u = mean_drive(err, e1)
                 if ns:
                     x = ad @ x + bd * u
@@ -356,15 +407,26 @@ class PLL:
             rdiv = f" / {self.r:.10g}" if abs(self.r - 1) > 1e-12 else ""
             rows.append(("reference", f"{self.ref_tone} {fmt_freq(self.f_ref, 10)} from {self.reference}{rdiv}: "
                                       f"{fmt_freq(self.f_pd, 10)} at {self.detector}"))
-            rows.append(("feedback", f"N = {self.n:.10g}" + (f", so the loop wants {fmt_freq(self.target, 10)}"
-                                                             if not self.locked and self.target else "")))
+            wants = f", so the loop wants {fmt_freq(self.target, 10)}" if not self.locked and self.target else ""
+            if self.feedback_text:     # an offset loop: the VCO is mixed with another oscillator on the way back
+                rows.append(("feedback", f"{self.feedback_text} at {self.detector}: an offset loop, N = {self.n:.10g}" +
+                             (", the VCO on the low side (the detector's sense is reversed)" if self.inverted else "") + wants))
+            else:
+                rows.append(("feedback", f"N = {self.n:.10g}{wants}"))
+            if self.modulator:
+                rows.append(("", self.modulator))
         rng = "" if self.fmin is None and self.fmax is None else \
             f", range {fmt_freq(self.fmin) if self.fmin else '…'} to {fmt_freq(self.fmax) if self.fmax else '…'}"
         rows.append(("VCO", f"{fmt_freq(self.kv)}/V, free-running {fmt_freq(self.f0, 10)}{rng}; "
                             f"tuning voltage {self.vtune:.3f} V"))
         if self.detector:
-            rows.append(("detector", f"charge pump {fmt_si(self.kd * 2 * math.pi, 'A')} ({fmt_si(self.kd, 'A')}/rad)"
+            rows.append(("detector", f"charge pump {fmt_si(self.kd0 * 2 * math.pi, 'A')} ({fmt_si(self.kd0, 'A')}/rad)"
                          if self.mode == "pfd" else f"mixer type, {self.kd:.4g} V/rad"))
+            mismatch, dz, _ = self.pump
+            if mismatch or dz or abs(self.kappa - 1) > 1e-6 or abs(self.tau0) > 1e-15:
+                parts = [f"mismatch {100 * mismatch:.3g} %" if mismatch else "", f"dead zone {dz * 1e12:.4g} ps" if dz else ""]
+                rows.append(("", ", ".join(x for x in parts if x) + (": " if mismatch or dz else "") +
+                             f"gain x {self.kappa:.3g} where it sits, {fmt_si(self.tau0, 's', 3)} off zero phase"))
         if self.filter_text:
             rows.append(("loop filter", self.filter_text))
         if self.bandwidth:
@@ -372,8 +434,13 @@ class PLL:
         elif self.detector:
             rows.append(("loop", "the open-loop gain never crosses one"))
         sp = self.spurs() if self.locked else []
-        if sp:
-            rows.append(("reference spurs", ", ".join(f"{dbc:.1f} dBc at ±{fmt_freq(f, 4)}" for f, dbc in sp[:3])))
+        show = lambda xs: ", ".join(f"{dbc:.1f} dBc at ±{fmt_freq(f, 4)}" for f, dbc in xs)  # noqa: E731
+        ref = [x for x in sp if x[0] >= 0.999 * self.f_pd]
+        frac = sorted((x for x in sp if x[0] < 0.999 * self.f_pd), key=lambda x: -x[1])
+        if ref:
+            rows.append(("reference spurs", show(ref[:3])))
+        if frac:
+            rows.append(("fractional spurs", show(frac[:4]) + (f" and {len(frac) - 4} more" if len(frac) > 4 else "")))
         if self.noise.get("total") is not None:
             pts = [f for f in (1e2, 1e3, 1e4, 1e5, 1e6, 1e7) if self.phase_noise(f) is not None]
             rows.append(("phase noise", ", ".join(f"{self.phase_noise(f):.1f} at {fmt_freq(f)}" for f in pts) + " (dBc/Hz)"))
@@ -396,25 +463,31 @@ class PLL:
         return "\n".join(lines)
 
 
+def _j0(x: float) -> float:
+    from scipy.special import jv
+    return float(jv(0, x))
+
+
 def _j1(x: float) -> float:
     from scipy.special import jv
     return float(jv(1, x))
 
 
-def _saw(e: float) -> float:
-    """A phase-frequency detector's mean output against phase error, as a fraction of the pump current: a
-    sawtooth through the origin that keeps its sign after a cycle slip."""
-    return math.copysign((abs(e) % (2 * math.pi)) / (2 * math.pi), e) if e else 0.0
+def _pump(x: float, dz: float = 0.0, mismatch: float = 0.0) -> float:
+    """A phase-frequency detector's mean output for a phase error of x cycles, as a fraction of the pump
+    current: a sawtooth through the origin that keeps its sign after a cycle slip. dz is the dead zone in
+    cycles, and mismatch raises the up pump (late edges, x > 0) and lowers the down pump by half of it each."""
+    if not x:
+        return 0.0
+    return math.copysign(max(abs(x) % 1.0 - dz, 0.0) * (1 + math.copysign(mismatch / 2, x)), x)
 
 
-def _saw_int(e: float) -> float:
-    """Integral of _saw from 0 to e."""
-    a = abs(e)
-    q, r = divmod(a, 2 * math.pi)
-    return q * math.pi + r * r / (4 * math.pi)
+def _pump_int(x: float, dz: float = 0.0, mismatch: float = 0.0) -> float:
+    """Integral of _pump from 0 to x."""
+    q, r = divmod(abs(x), 1.0)
+    return (q * (1 - dz) ** 2 / 2 + max(r - dz, 0.0) ** 2 / 2) * (1 + math.copysign(mismatch / 2, x))
 
 
-# ---------------------------------------------------------------- finding and solving the loops
 def _extended(profile):
     """A phase-noise profile as a function of offset, carried past its ends on its end slopes. A loop needs
     this: the VCO's noise below its first point is what the loop removes, and leaving it out would put a
@@ -433,13 +506,19 @@ def _extended(profile):
     return at
 
 
-def _loop_noise(pll: PLL, ref_profile, pd_floor, vco_free) -> tuple | None:
+def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None) -> tuple | None:
     """The VCO's phase noise in the loop. Fills pll.offsets and pll.noise; returns the profile for its tone,
-    over the offsets the reference's and the VCO's own profiles span between them."""
-    ends = [p for p in (ref_profile, vco_free) if p]
+    over the offsets the profiles span between them.
+
+    sources: [(label, profile, dB)] for each oscillator the loop follows: its profile raised by dB (its
+    frequency's share in the VCO's), through the loop's lowpass. modulator: (Hz, A^2/Hz), the
+    fractional-N divider's noise as current on the tuning line (hetsim.fracn)."""
+    ends = [(p[0][0], p[-1][0]) for p in [x[1] for x in sources] + [vco_free] if p]
+    if modulator is not None:
+        ends.append((max(float(modulator[0][0]), 10.0), float(modulator[0][-1])))
     if not ends and pd_floor is None:
         return None
-    lo, hi = (min(p[0][0] for p in ends), max(p[-1][0] for p in ends)) if ends else (100.0, 1e7)
+    lo, hi = (min(a for a, _ in ends), max(b for _, b in ends)) if ends else (100.0, 1e7)
     if hi <= lo:
         lo, hi = lo / 10, hi * 10
     count = max(int(round(math.log10(hi / lo) * POINTS_PER_DECADE)) + 1, 2)
@@ -451,16 +530,41 @@ def _loop_noise(pll: PLL, ref_profile, pd_floor, vco_free) -> tuple | None:
     cl = 20 * np.log10(np.abs(pll.closed_loop(offs)) + 1e-300)
     er = 20 * np.log10(np.abs(pll.error(offs)) + 1e-300)
     parts = {}
-    if ref_profile:
-        parts["reference"] = _extended(ref_profile)(offs) + 20 * math.log10(pll.n / pll.r) + cl   # by f_vco / f_ref
+    for label, profile, up in sources:
+        if profile:
+            y = _extended(profile)(offs) + up + cl
+            parts[label] = 10 * np.log10(10 ** (parts[label] / 10) + 10 ** (y / 10)) if label in parts else y
     if pd_floor is not None:
         parts["detector"] = pd_floor + 10 * math.log10(pll.f_pd) + 20 * math.log10(pll.n) + cl
+    if modulator is not None:
+        from .fracn import smooth_psd
+        # current on the tuning line -> phase at the VCO: i / Kd * N through the loop's lowpass; half is one sideband
+        psd = smooth_psd(modulator[0], modulator[1], offs) * (pll.n / pll.kd) ** 2 / 2
+        with np.errstate(divide="ignore"):
+            parts["modulator"] = 10 * np.log10(psd) + cl
     if vco_free:
         parts["vco"] = _extended(vco_free)(offs) + er
     total = 10 * np.log10(sum(10 ** (y / 10) for y in parts.values()))
-    pll.offsets = offs
-    pll.noise = {**parts, "total": total}
-    return tuple((float(f), float(v)) for f, v in zip(offs, total))
+    keep = np.isfinite(total)
+    if not keep.any():
+        return None
+    pll.offsets = offs[keep]
+    pll.noise = {**{k: y[keep] for k, y in parts.items()}, "total": total[keep]}
+    return tuple((float(f), float(v)) for f, v in zip(pll.offsets, pll.noise["total"]))
+
+
+def _detector_jitter(pll: PLL) -> float:
+    """rms timing error at the detector from the loop's own noise, seconds: what smooths a dead zone."""
+    if pll.offsets is None or len(pll.offsets) < 2:
+        return 0.0
+    f = pll.offsets
+    inv = np.abs(1.0 / pll.open_loop(f)) ** 2            # the loop's lowpass back to its highpass: E / CL = 1 / L
+    lin = np.zeros(len(f))
+    for k, y in pll.noise.items():
+        if k not in ("total", "modulator"):              # the modulator's pattern is already in the sequence
+            lin += 10 ** (y / 10) * (1.0 if k == "vco" else inv)
+    rad = math.sqrt(2 * float(np.sum((lin[1:] + lin[:-1]) / 2 * np.diff(f)))) / pll.n
+    return rad / (2 * math.pi * pll.f_pd)
 
 
 def _filter_text(lf) -> str:
@@ -502,6 +606,28 @@ def _free(vco, pll) -> None:
     vco.pll = pll
 
 
+def _origin_tone(circuit, origin, done, busy):
+    """The tone a loop follows from a source or another loop's VCO."""
+    src = circuit.blocks[origin]
+    if src.kind == "vco":
+        _solve(circuit, origin, done, busy)
+        return src.tone
+    if not src.tones:
+        raise PLLError(f"{origin} emits nothing")
+    return max(src.tones, key=lambda t: t.power)
+
+
+def _form_text(form: dict, tones: dict) -> str:
+    """'LO/10 - LO2/10' for a feedback path's coefficients."""
+    out = []
+    for o, c in sorted(form.items(), key=lambda oc: oc[1] < 0):     # what adds, then what subtracts
+        mag = abs(Fraction(c))
+        term = tones[o].name if mag == 1 else f"{tones[o].name}/{mag.denominator}" if mag.numerator == 1 else \
+            f"{float(mag):.6g} x {tones[o].name}"
+        out.append(("- " if c < 0 else "+ " if out else "") + term)
+    return " ".join(out)
+
+
 def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     try:
         hit = trace_tune(circuit, name)
@@ -520,7 +646,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
         return None
     pd_name, lf, gain = hit
     pd = circuit.blocks[pd_name]
-    pll = PLL(**base, detector=pd_name, loop_filter=lf.name if lf else None, mode=pd.mode, kd=pd.gain,
+    pll = PLL(**base, detector=pd_name, loop_filter=lf.name if lf else None, mode=pd.mode, kd=pd.gain, kd0=pd.gain,
               path_gain=gain, freq=vco.clamp(vco.f0))
 
     def fail(msg):
@@ -532,72 +658,148 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
         _free(vco, pll)
         return pll
 
+    # where the detector's two inputs come from: one side from this VCO (the feedback), the other not
     sides = {}
     for port in ("ref", "fb"):
         try:
-            sides[port] = trace_origin(circuit, (pd_name, port))
+            sides[port] = trace_paths(circuit, (pd_name, port))
         except PLLError as e:
             return fail(str(e))
-    fb = [p for p, (origin, _, _) in sides.items() if origin == name]
+    fb = [p for p, paths in sides.items() if any(name in form for form, _ in paths)]
     if len(fb) != 1:
         return fail(f"neither input of {pd_name} comes from {name}: the feedback path is missing" if not fb
                     else f"both inputs of {pd_name} come from {name}: there is no reference")
-    ref_port = "ref" if fb[0] == "fb" else "fb"
-    origin, r_ref, _ = sides[ref_port]
-    r_fb = sides[fb[0]][1]
-    src = circuit.blocks[origin]
-    if src.kind == "vco":
-        try:
-            _solve(circuit, origin, done, busy)
-        except PLLError as e:
-            return fail(str(e))
-        ref_spec = src.tone
-    else:
-        if not src.tones:
-            return fail(f"the reference {origin} emits nothing")
-        ref_spec = max(src.tones, key=lambda t: t.power)
+    ref_paths = sides["ref" if fb[0] == "fb" else "fb"]
+    fb_paths = [x for x in sides[fb[0]] if name in x[0]]
+    tones = {name: vco.tone}
+    try:
+        for form, _ in ref_paths + fb_paths:
+            for o in form:
+                if o not in tones:
+                    tones[o] = _origin_tone(circuit, o, done, busy)
+    except PLLError as e:
+        return fail(str(e))
+
+    # every lock point the wiring allows: a mixer gives one for each of its products
+    found = []
+    for ref_form, _ in ref_paths:
+        f_pd = sum(float(c) * tones[o].freq for o, c in ref_form.items())
+        if f_pd <= 0:
+            continue
+        for fb_form, passed in fb_paths:
+            c_v = float(fb_form[name])
+            rest = sum(float(c) * tones[o].freq for o, c in fb_form.items() if o != name)
+            f_v = (f_pd - rest) / c_v
+            if f_v > 0:
+                found.append((f_v, f_pd, ref_form, fb_form, passed, rest))
+    if not found:
+        return fail(f"no VCO frequency puts the two inputs of {pd_name} on one frequency")
+    inside = [x for x in found if (vco.fmin is None or x[0] >= vco.fmin) and (vco.fmax is None or x[0] <= vco.fmax)]
+    target, f_pd, ref_form, fb_form, passed, rest = min(inside or found, key=lambda x: abs(x[0] - vco.f0))
+    if len({round(x[0], 3) for x in inside}) > 1:
+        pll.warnings.append(f"the loop could lock at {' or '.join(fmt_freq(x[0], 10) for x in sorted(inside))}: a mixer in "
+                            f"it makes a sum and two differences. Taken: {fmt_freq(target, 10)}, nearest the VCO's "
+                            "free-running frequency; narrow its range to choose")
+    origin = max(ref_form, key=lambda o: abs(ref_form[o]))
+    ref_spec = tones[origin]
+    c_v = float(fb_form[name])
     pll.reference, pll.ref_tone, pll.f_ref = origin, ref_spec.name, ref_spec.freq
-    pll.f_pd = ref_spec.freq * float(r_ref)
-    pll.r, pll.n = float(1 / r_ref), float(1 / r_fb)
-    pll.target = pll.f_pd * pll.n
+    pll.f_pd, pll.target = f_pd, target
+    pll.r, pll.n = ref_spec.freq / f_pd, 1 / abs(c_v)
+    pll.offset, pll.inverted, pll.feedback = rest, c_v < 0, {o: float(c) for o, c in fb_form.items()}
+    offset_loop = len(fb_form) > 1
 
     # the loop filter, for this loop
     current = pd.mode == "pfd"
     if lf is None:
         if current:
             return fail(f"a charge pump ({pd_name}) needs a loop filter between it and {name}")
-    else:
-        lf.configure(pll.loop_gain, current)
-        if not lf.designed and lf.current != current:
-            return fail(f"{lf.name} is a {'passive charge-pump' if lf.current else 'voltage-driven (r1)'} filter, but "
-                        f"{pd_name} gives a {'current' if current else 'voltage'}" +
-                        ("" if current else ": give it r1, or bw and a phase margin"))
-        pll.zpk = lf.zpk
-    pll.filter_text = _filter_text(lf)
-    pll._margins()
-    pll.ripple = pd.ripple(pll.f_pd)
+    elif not lf.designed and lf.current != current:
+        return fail(f"{lf.name} is a {'passive charge-pump' if lf.current else 'voltage-driven (r1)'} filter, but "
+                    f"{pd_name} gives a {'current' if current else 'voltage'}" +
+                    ("" if current else ": give it r1, or bw and a phase margin"))
 
-    in_range = (vco.fmin is None or pll.target >= vco.fmin) and (vco.fmax is None or pll.target <= vco.fmax)
+    def close_loop():
+        if lf is not None:
+            lf.configure(pll.loop_gain, current)
+            pll.zpk = lf.zpk
+        pll._margins()
+
+    close_loop()
+    # each oscillator the loop follows: its noise reaches the VCO by its frequency's share in the VCO's
+    sources = [("reference", tones[o].phase_noise, 20 * math.log10(abs(float(c)) * pll.n)) for o, c in ref_form.items()]
+    sources += [(o, tones[o].phase_noise, 20 * math.log10(abs(float(c)) * pll.n)) for o, c in fb_form.items() if o != name]
+
+    # a fractional-N divider's pattern and the charge pump as it is (hetsim.fracn)
+    drive = None
+    frac = [circuit.blocks[b] for b in passed if circuit.blocks[b].kind == "divider" and circuit.blocks[b].timing_error()]
+    if current and (frac or pd.real or pd.leak):
+        from .fracn import detector_drive
+        error, repeats, f_in = np.zeros(1), True, f_pd
+        if frac:
+            div = frac[0]
+            after = passed[passed.index(div.name) + 1:]
+            if len(frac) > 1 or any(circuit.blocks[b].kind in ("divider", "multiplier") or "lo" in circuit.blocks[b].ports
+                                    for b in after):
+                pll.warnings.append(f"{div.name}'s modulator isn't modelled here: only one fractional divider, with "
+                                    "nothing changing its frequency before the detector")
+            else:
+                error, repeats = div.timing_error()
+                f_in = f_pd * float(div.n)
+                pll.modulator = (f"{div.name}: " + {1: "accumulator", 2: "MASH 1-1", 3: "MASH 1-1-1"}[div.sd_order] +
+                                 f", fraction {div.n % 1}" + (f" of modulus {div.modulus}" if div.modulus else "") +
+                                 (f", repeating every {len(error)} cycles" if repeats else ", not repeating"))
+        jitter = 0.0
+        for _ in range(3 if pd.dead_zone or pd.mismatch else 1):
+            # kept on the detector, which the viewers keep between updates: a long pattern takes a few ms each time
+            key = (pd.icp, f_pd, f_in, id(error), repeats, pd.mismatch, pd.on_time, pd.dead_zone, pd.leak,
+                   float(f"{jitter:.4g}"), pll.zpk and (tuple(pll.zpk[0]), tuple(pll.zpk[1])), pll.bandwidth)
+            cache = pd.__dict__.setdefault("_drives", {})
+            drive = cache.get(key)
+            if drive is None:
+                if len(cache) > 16:
+                    cache.clear()
+                reach = (lambda f: pll.closed_loop(f)) if pll.bandwidth else None     # which lines get to the VCO
+                drive = cache[key] = detector_drive(pd.icp, f_pd, f_in, error, repeats, pd.mismatch, pd.on_time,
+                                                    pd.dead_zone, pd.leak, jitter, reach)
+            pll.kappa, pll.tau0 = drive.kappa, drive.tau0
+            pll.kd = pd.gain * max(drive.kappa, 1e-12)
+            close_loop()
+            if not (pd.dead_zone or pd.mismatch) or pll.bandwidth is None:
+                break
+            _loop_noise(pll, sources, pd.pn_floor, vco.pn_free)      # the loop's own noise smooths the pump's bend
+            jitter = _detector_jitter(pll)
+        pll.pump = (pd.mismatch, pd.dead_zone, (pd.icp * pd.mismatch) * pd.on_time * f_pd - pd.leak)
+    pll.filter_text = _filter_text(lf)
+    pll.ripple = pd.ripple(f_pd) + ([(float(part) * f_pd, a) for part, a in drive.lines] if drive else [])
+
+    in_range = (vco.fmin is None or target >= vco.fmin) and (vco.fmax is None or target <= vco.fmax)
     if not in_range:
-        pll.freq = vco.clamp(pll.target)
-        edge = "top" if pll.target > pll.freq else "bottom"
-        pll.reason = f"the loop wants {fmt_freq(pll.target, 10)}, outside the VCO's range"
+        pll.freq = vco.clamp(target)
+        edge = "top" if target > pll.freq else "bottom"
+        pll.reason = f"the loop wants {fmt_freq(target, 10)}, outside the VCO's range"
         pll.warnings.append(f"not locked: {pll.reason}; it sits at the {edge} of it, {fmt_freq(pll.freq, 10)}")
+    elif pll.kappa < 1e-3:
+        pll.freq = target
+        pll.reason = (f"the detector's dead zone of {pd.dead_zone * 1e12:.4g} ps swallows the loop: nothing here moves "
+                      "the phase error out of it (no leakage, noise or fractional divider), so the loop has no gain "
+                      "and the phase wanders across it")
+        pll.warnings.append(f"not locked: {pll.reason}")
     elif pll.bandwidth is None:
-        pll.freq = pll.target
+        pll.freq = target
         pll.reason = "the loop gain never reaches one"
         pll.warnings.append(f"not locked: {pll.reason} (more detector gain, kvco or filter gain is needed)")
     elif pll.phase_margin <= 0:
-        pll.freq = pll.target
+        pll.freq = target
         pll.reason = f"the loop is unstable (phase margin {pll.phase_margin:.0f}°)"
         pll.warnings.append(f"not locked: {pll.reason}")
-    elif lf is None and abs(pll.target - vco.f0) > pd.gain * gain * vco.kv:
+    elif lf is None and abs(target - vco.f0) > pd.gain * gain * vco.kv:
         pll.freq = vco.clamp(vco.f0)
         pll.reason = (f"a first-order loop holds only ±{fmt_freq(pd.gain * gain * vco.kv, 4)} around the "
-                      f"free-running frequency, and {fmt_freq(pll.target, 10)} is further")
+                      f"free-running frequency, and {fmt_freq(target, 10)} is further")
         pll.warnings.append(f"not locked: {pll.reason}")
     else:
-        pll.freq, pll.locked = pll.target, True
+        pll.freq, pll.locked = target, True
         if pll.phase_margin < PM_WARN:
             pll.warnings.append(f"phase margin is only {pll.phase_margin:.0f}°: the loop rings, and its noise peaks "
                                 f"near {fmt_freq(pll.bandwidth, 3)}")
@@ -605,10 +807,19 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
             pll.warnings.append(f"loop bandwidth {fmt_freq(pll.bandwidth, 3)} is over a tenth of the comparison "
                                 f"frequency {fmt_freq(pll.f_pd, 4)}: a real loop samples once a cycle and is less "
                                 "stable than this continuous model says")
+        if pll.kappa < 0.5:
+            pll.warnings.append(f"the detector's dead zone leaves it {-20 * math.log10(pll.kappa):.0f} dB short of its "
+                                "gain: the phase error sits inside it most of the time")
+    if offset_loop:
+        pll.feedback_text = _form_text(fb_form, tones)
     pll.vtune = vco.v0 + (pll.freq - vco.f0) / vco.kv
     vco.tone.freq = pll.freq
     vco.pll = pll
-    profile = _loop_noise(pll, ref_spec.phase_noise, pd.pn_floor, vco.pn_free) if pll.locked else None
+    pd.drive = list(drive.lines) if drive and pll.locked else []
+    # a short pattern's lines belong on the time-domain grid; a long one's would make it too fine to use
+    pd.grid_lines = [float(part) * f_pd for part, _ in pd.drive] if drive and drive.cycles <= 64 else []
+    modulator = (drive.noise_f, drive.noise_psd) if drive and drive.noise_f is not None else None
+    profile = _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, modulator) if pll.locked else None
     vco.tone.phase_noise = profile if pll.locked else vco.pn_free
     return pll
 
@@ -624,6 +835,8 @@ def resolve(circuit) -> dict[str, PLL]:
     for b in circuit.blocks.values():
         if b.kind == "loop_filter":
             b.configure(None, True)
+        elif b.kind == "phase_detector":
+            b.drive, b.grid_lines = [], []
     done: dict = {}
     for n in vcos:
         try:

@@ -32,9 +32,9 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `Splitter` | `splitter` | 2-way splitter or combiner |
 | `Load` | `load` | Termination |
 | `VCO` | `vco` | Tuned oscillator: `f0`, `kvco`, range, harmonics, phase noise, FM from its `tune` port |
-| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple and a noise floor |
+| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple, a noise floor, pump mismatch, on time and dead zone |
 | `LoopFilter` | `loop_filter` | Order 1 to 4, designed from bandwidth and phase margin or given by components |
-| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8` |
+| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8`. Fractional n with a MASH modulator (`sd_order`) |
 | `Multiplier` | `multiplier` | Frequency × n, conversion loss or fixed output, other harmonics |
 | `CombGenerator` | `comb` | Every harmonic, with a slope or a pulse-width envelope |
 | `Detector`, `XYPlot` | `detector`, `xyplot` | Power reading and X/Y display, for the desktop app (import from `hetsim.blocks`) |
@@ -53,6 +53,7 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `Spectrum.table(...)` | A text table |
 | `Result.plls`, `TDResult.plls` | `{VCO name: PLL}` for the loops in the circuit |
 | `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |
+| `PLL.kappa`, `tau0`, `modulator`, `offset`, `feedback` | The detector's gain and standing offset with a real pump, the fractional-N modulator, and an offset loop's feedback |
 | `PLL.open_loop(f)`, `closed_loop(f)`, `error(f)` | The loop's gain, lowpass and highpass |
 | `PLL.spurs()`, `noise`, `phase_noise(offset)`, `integrated_noise()` | Reference spurs and phase noise by contribution |
 | `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips` |
@@ -75,6 +76,10 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `compare_budgets(budgets)` | Text: several budgets side by side |
 | `budget_sweep(circuit, param, values, ...)` | `BudgetSweep`: the budget with one parameter stepped |
 | `monte_carlo(circuit, runs, tolerances, specs, dist, seed)` | `MonteCarlo`: spread, drivers and yield over the tolerances |
+
+`hetsim.fracn` holds the fractional-N model on its own: `modulator_sequence(frac, order, modulus)` for the
+timing error of each divided edge, `detector_drive(...)` for what a charge pump makes of it, and
+`mash_noise_dbc(f, f_pd, order)` for the textbook density.
 
 ## Netlists
 

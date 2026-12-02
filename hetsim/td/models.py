@@ -442,17 +442,29 @@ def _phase_detector(b: PhaseDetector, inc, ctx):
     from scipy import fft as sfft
     r, f = inc["ref"], inc["fb"]
     hit = ctx.cache.get("pd")
-    if hit is not None and hit[0] is r and hit[1] is f:
+    key = tuple(b.drive)
+    if hit is not None and hit[0] is r and hit[1] is f and hit[3] == key:
         return {"out": hit[2]}
     Y = np.zeros(ctx.n // 2 + 1, complex)
     top = len(Y) - 1
     cr = _carrier(r, ctx) if r.any() else None
     cf = _carrier(f, ctx) if f.any() else None
     if b.mode == "pfd":
-        if cr and b.leak:        # the pump's pulses making up the leakage: a current, as volts across Z0
-            for h in range(1, b.ripple_harmonics + 1):
+        if cr:                   # the pump's ripple, a current, as volts across Z0
+            f_pd = cr[0] * ctx.df
+            for fk, a in b.ripple(f_pd):
+                h = int(round(fk / f_pd))
                 if h * cr[0] < top:
-                    Y[h * cr[0]] += 2 * b.leak * Z0 * ctx.n / 2 * np.exp(1j * h * cr[1])
+                    Y[h * cr[0]] += a * Z0 * ctx.n / 2 * np.exp(1j * h * cr[1])
+            moved = 0
+            for part, a in b.drive:      # a fractional-N divider's lines
+                k = cr[0] * float(part)
+                moved += abs(k - round(k)) > 1e-6
+                if 0 < round(k) < top:
+                    Y[int(round(k))] += a * Z0 * ctx.n / 2
+            if moved:
+                ctx.warn(f"{moved} fractional-N line(s) aren't on the {ctx.df:g} Hz grid; moved to the nearest bin. "
+                         "Refine the resolution to hold them")
     elif cr and cf:
         a = b.kd_v * ctx.n / 2
         if cr[0] + cf[0] < top:
@@ -461,7 +473,7 @@ def _phase_detector(b: PhaseDetector, inc, ctx):
         if d:
             Y[abs(d)] += a * np.exp(1j * (cr[1] - cf[1]) * (1 if d > 0 else -1))
     y = sfft.irfft(Y, ctx.n)
-    ctx.cache["pd"] = (r, f, y)
+    ctx.cache["pd"] = (r, f, y, key)
     return {"out": y}
 
 

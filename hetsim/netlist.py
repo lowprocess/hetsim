@@ -12,7 +12,8 @@
     chain: [ant, pre, lna, mix, iff]          # optional shorthand, default ports
     wires:
       - [lo.out, mix.lo]
-    layout: {ant: {x: 0, y: 0}}               # ignored by the engine, preserved on save
+    layout: {ant: {x: 0, y: 0}}               # ignored by the engine, preserved on save;
+                                              # flip: true draws a block right to left (a loop's feedback)
 
 A block may carry `tolerance: {param: amount}`, e.g. `tolerance: {gain_db: 1.5, f0: 50kHz}`: the
 +/- spread hetsim.tolerance gives that parameter. The solvers ignore it; it is preserved on save.

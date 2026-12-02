@@ -1,5 +1,6 @@
 """A PLL synthesiser built in Python: where it locks, how the loop filter's order and bandwidth trade
-reference spurs against lock time and phase noise, and the lock transient.
+reference spurs against lock time and phase noise, the lock transient, and a fractional-N loop with
+each order of modulator and a real charge pump.
 
     python examples/pll_example.py            # prints the tables, writes examples/pll_loop.png
 """
@@ -31,6 +32,43 @@ def synthesiser(n=1107, order=3, bw="5kHz", margin=50):
     return c
 
 
+def fractional_n(n="48.2517", order=3, **pump):
+    """50 MHz at the detector and a fractional divider: the VCO at n x 50 MHz, here 2412.585 MHz."""
+    c = Circuit("fractional-N")
+    c.add("ref", Source(tones=[{"name": "REF", "freq": "50MHz", "power": 0,
+                                "phase_noise": [["100Hz", -120], ["1kHz", -145], ["10kHz", -155], ["1MHz", -160]]}]))
+    c.add("pfd", PhaseDetector(mode="pfd", icp_ma=2.5, noise_floor_dbc_hz=-225, **pump))
+    c.add("lf", LoopFilter(order=4, bw="100kHz", phase_margin_deg=50, pole_ratio=0.6))
+    c.add("vco", VCO(f0="2.4GHz", kvco="60MHz", fmin="2.3GHz", fmax="2.6GHz", power_dbm=5, name="LO",
+                     phase_noise=[["10kHz", -85], ["100kHz", -110], ["1MHz", -132], ["10MHz", -152], ["100MHz", -160]]))
+    c.add("split", Splitter())
+    c.add("ndiv", Divider(n=n, sd_order=order))
+    c.add("out", Load())
+    c.chain("ref", "pfd", "lf", "vco", "split")
+    c.connect("split.a", "out")
+    c.connect("split.b", "ndiv")
+    c.connect("ndiv", "pfd.fb")
+    return c
+
+
+def fractional():
+    print("\nFractional-N, 48.2517 x 50 MHz = 2412.585 MHz, 100 kHz loop: the modulator's order, then the charge pump.")
+    print(f"{'modulator':>12}  {'pump':>22}  {'noise at 10 kHz':>16}  {'at 1 MHz':>9}  {'worst fractional spur':>26}  "
+          f"{'reference spur':>14}  {'rms phase':>9}")
+    for order, pump, label in ((None, {}, "ideal"), (1, {}, "ideal"), (2, {}, "ideal"), (3, {}, "ideal"),
+                               (3, dict(mismatch_pct=5, on_time_ns=1.5), "5 % mismatch"),
+                               # a steady current on the tuning line moves the pattern clear of the pump's bend
+                               (3, dict(mismatch_pct=5, on_time_ns=1.5, leakage_na=150e3), "...and 150 µA offset"),
+                               (3, dict(dead_zone_ps=100), "100 ps dead zone")):
+        p = fractional_n(order=order, **pump).pll("vco")
+        frac = sorted((x for x in p.spurs() if x[0] < 0.999 * p.f_pd), key=lambda x: -x[1])
+        spur = f"{frac[0][1]:.1f} dBc at {fmt_freq(frac[0][0], 4)}" if frac else "none"
+        name = {None: "none (ideal)", 1: "accumulator", 2: "MASH 1-1", 3: "MASH 1-1-1"}[order]
+        ref = next((f"{d:.1f} dBc" for f, d in p.spurs() if f >= 0.999 * p.f_pd), "none")
+        print(f"{name:>12}  {label:>22}  {p.phase_noise(1e4):>9.1f} dBc/Hz  {p.phase_noise(1e6):>9.1f}  {spur:>26}  "
+              f"{ref:>14}  {p.integrated_noise()[0]:>8.2f}°")
+
+
 def main():
     c = synthesiser()
     r = c.simulate()
@@ -54,6 +92,8 @@ def main():
         lock = p.transient(start="98.7MHz", duration=0.03).lock_time()
         print(f"{fmt_freq(bw):>10}  {p.spurs()[0][1]:>12.1f} dBc  {lock * 1e6:>6.0f} µs  {p.phase_noise(1e3):>9.1f} dBc/Hz"
               f"  {p.phase_noise(1e4):>10.1f}  {p.integrated_noise()[0]:>8.2f}°")
+
+    fractional()
 
     try:
         import matplotlib

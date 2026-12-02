@@ -59,6 +59,7 @@ wires:
   - [split.a, mix.lo]
   - [split.b, ndiv.in]
   - [ndiv.out, pfd.fb]
+# ndiv is flipped (drawn right to left), so the feedback runs back under the loop: select a block and press H
 layout:
   ref:   {x: 0, y: 0}
   rdiv:  {x: 150, y: 0}
@@ -66,10 +67,10 @@ layout:
   lf:    {x: 450, y: 0}
   vco:   {x: 600, y: 0}
   split: {x: 750, y: 0}
-  ndiv:  {x: 520, y: -150}
-  ant:   {x: 450, y: 240}
-  pre:   {x: 600, y: 240}
-  lna:   {x: 750, y: 240}
-  mix:   {x: 900, y: 240}
-  iff:   {x: 1050, y: 240}
-  ifamp: {x: 1200, y: 240}
+  ndiv:  {x: 520, y: 120, flip: true}
+  ant:   {x: 450, y: 260}
+  pre:   {x: 600, y: 260}
+  lna:   {x: 750, y: 260}
+  mix:   {x: 900, y: 260}
+  iff:   {x: 1050, y: 260}
+  ifamp: {x: 1200, y: 260}

@@ -39,10 +39,10 @@ CHOICES = {
 BOOLS = {"harmonics"}
 SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
         "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r1"}   # a loop filter's components: edit them in the netlist
-INTS = {"order", "max_order", "bits", "n", "max_harmonic"}
+INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus"}
 UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "", "v0": "V", "icp_ma": "mA",
          "kd": "V/rad", "leakage_na": "nA", "noise_floor_dbc_hz": "dBc/Hz", "pole_ratio": "", "duty": "",
-         "pulse_width_ps": "ps", "n": ""}
+         "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps"}
 
 # what File > New starts from: the smallest circuit the model accepts, to build on
 NEW_CIRCUIT = """\
@@ -84,6 +84,8 @@ RANGES = {
     "phase_margin_deg": (10, 85, 0.5, 50), "pole_ratio": (0.05, 1, 0.01, 1), "n": (1, 2000, 1, 2),
     "duty": (0.05, 0.95, 0.01, 0.5), "max_harmonic": (1, 100, 1, 5), "slope_db": (0, 10, 0.1, 0),
     "pulse_width_ps": (1, 100000, 1, 100),
+    "sd_order": (1, 3, 1, 3), "modulus": (2, 65536, 1, 1000), "mismatch_pct": (0, 30, 0.1, 5),
+    "on_time_ns": (0, 10, 0.05, 2), "dead_zone_ps": (0, 1000, 1, 50),
 }
 ISO = (0, 100, 0.5, 40)
 SWEEP_BUDGET_S = 0.5   # time the viewer spends on a band sweep per update (automatic steps)
@@ -138,6 +140,8 @@ def _block_line(text: str, name: str) -> int | None:
     m = re.compile(rf"^[ \t]*[\"']?{re.escape(name)}[\"']?[ \t]*:", re.M).search(text, pos)
     return text.count("\n", 0, m.start()) + 1 if m else None
 
+
+OUTPUT_PORTS = {"out", "if", "a", "b", "sweep"}   # the ports a block drives; the rest take a signal in
 
 # schematic editor: parameters a newly added block starts with, and its name prefix
 ADD_DEFAULTS = {
@@ -465,7 +469,8 @@ def describe(d: dict) -> list[dict]:
                     unit = (UNITS[pname] if pname in UNITS else "deg" if pname.endswith("_deg") else "dBc" if pname.endswith("_dbc")
                             else "dBm" if pname.endswith("_dbm") else "dB")
                     entry.update(kind="number", value=v, min=min(lo, v), max=max(hi, v), step=step, unit=unit)
-                if kind == "phase_detector" and pname in ("icp_ma", "leakage_na", "kd"):
+                if kind == "phase_detector" and pname in ("icp_ma", "leakage_na", "kd", "mismatch_pct", "on_time_ns",
+                                                           "dead_zone_ps"):
                     entry["when"] = {"mode": ["mixer"] if pname == "kd" else ["pfd"]}
                 if kind == "loop_filter" and pname == "pole_ratio":
                     entry["when"] = {"order": [3, 4]}
@@ -649,7 +654,10 @@ class ViewerModel:
                 probe = f"{n}.{b.default_out}"
                 break
         schematic = {
-            "blocks": [{"name": n, "type": b.kind, "ports": list(b.ports), "controls": list(b.controls)}
+            # outputs are drawn differently from inputs; a flipped block is drawn right to left
+            "blocks": [{"name": n, "type": b.kind, "ports": list(b.ports), "controls": list(b.controls),
+                        "outputs": [p for p in b.ports if p in OUTPUT_PORTS],
+                        "flip": bool(((self.base.get("layout") or {}).get(n) or {}).get("flip"))}
                        for n, b in c.blocks.items()],
             "wires": [list(w) for w in c.wire_list()],
             "layout": self.base.get("layout") or {},
@@ -664,7 +672,7 @@ class ViewerModel:
     def edit(self, op: dict) -> dict:
         """Apply one schematic operation to the netlist text and rebuild.
 
-        op: {"op": "move" | "add" | "delete" | "rename" | "connect" | "disconnect", ...}, plus an
+        op: {"op": "move" | "flip" | "add" | "delete" | "rename" | "connect" | "disconnect", ...}, plus an
         optional "layout" {block: {x, y}} merged first, so blocks placed automatically stay put.
         """
         old = parse_text(self.text)
@@ -680,6 +688,16 @@ class ViewerModel:
         renames, added = {}, None
         if kind == "move":
             pass
+        elif kind == "flip":       # draw the block right to left: its inputs on the right, its outputs on the left
+            name = op.get("block")
+            if name not in blocks:
+                raise NetlistTextError(f"no block {name!r}")
+            lay = dict(new.get("layout") or {})
+            entry = dict(lay.get(name) or {})
+            if entry.pop("flip", False) is not True:
+                entry["flip"] = True
+            lay[name] = entry
+            new["layout"] = lay
         elif kind == "add":
             t = op.get("type")
             if t not in ADD_DEFAULTS:
@@ -1001,7 +1019,7 @@ def fundamental_test(c):
 
 def pll_line(p) -> str:
     """A locked loop in one line, for the viewers' message area."""
-    div = f"{p.n:.10g} x {fmt_freq(p.f_pd, 6)}"
+    div = f"{p.feedback_text} = {fmt_freq(p.f_pd, 6)}" if p.feedback_text else f"{p.n:.10g} x {fmt_freq(p.f_pd, 6)}"
     return (f"{p.vco}: locked at {fmt_freq(p.freq, 10)} ({div}), loop bandwidth {fmt_freq(p.bandwidth, 3)}, "
             f"phase margin {p.phase_margin:.0f}°, tuning voltage {p.vtune:.2f} V")
 

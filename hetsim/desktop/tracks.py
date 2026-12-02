@@ -128,10 +128,10 @@ BW, BH = 64, 48   # block body size in schematic units
 COL_PITCH, ROW_PITCH = 150.0, 130.0   # auto-layout grid: room for a block's name and three detail lines
 
 
-def port_layout(ports: list[str]) -> dict[str, tuple[float, float, int, int]]:
-    """Port positions relative to a block: inputs left, outputs right, LO on top, a source's
-    sweep (control) port at the bottom. Returns {port: (x, y, dx, dy)} with (dx, dy) the
-    direction a wire leaves in."""
+def port_layout(ports: list[str], flip: bool = False) -> dict[str, tuple[float, float, int, int]]:
+    """Port positions relative to a block: inputs left, outputs right (swapped for a flipped block,
+    which runs right to left), LO on top, a source's sweep (control) port at the bottom. Returns
+    {port: (x, y, dx, dy)} with (dx, dy) the direction a wire leaves in."""
     left, right, top, bottom = [], [], [], []
     for p in ports:
         if p == "lo":
@@ -144,6 +144,8 @@ def port_layout(ports: list[str]) -> dict[str, tuple[float, float, int, int]]:
             left.append(p)
         else:
             (left if len(left) <= len(right) else right).append(p)
+    if flip:
+        left, right = right, left
     out = {}
     for i, p in enumerate(left):
         out[p] = (0.0, BH * (i + 1) / (len(left) + 1), -1, 0)
@@ -164,7 +166,7 @@ def auto_layout(blocks: list[dict], wires: list) -> dict[str, tuple[float, float
     names = [b["name"] for b in blocks]
     side, succ, pred, edges, feeds, back = {}, {n: [] for n in names}, {n: [] for n in names}, [], {}, {}
     for b in blocks:
-        for p, pos in port_layout(b["ports"]).items():
+        for p, pos in port_layout(b["ports"], b.get("flip", False)).items():
             side[f"{b['name']}.{p}"] = pos
     for a, b in wires:
         pa, pb = side.get(a), side.get(b)
@@ -262,7 +264,8 @@ def route(a: tuple, b: tuple) -> list[tuple[float, float]]:
         my = (r[1] + l[1]) / 2 + (8 if r[1] > l[1] else -8) if far else max(r[1], l[1]) + BH + 40
         pts += [(a1[0], my), (b1[0], my)]
     elif ha and hb:
-        mx = (a1[0] + b1[0]) / 2
+        # two ports facing the same way (one block flipped): out past both, then back in
+        mx = (a1[0] + b1[0]) / 2 if a[2] != b[2] else max(a1[0], b1[0]) if a[2] > 0 else min(a1[0], b1[0])
         pts += [(mx, a1[1]), (mx, b1[1])]
     elif ha:
         pts.append((b1[0], a1[1]))

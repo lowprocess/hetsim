@@ -639,3 +639,256 @@ def test_command_line(capsys, tmp_path):
     assert doc["spurs"][0]["offset"] == pytest.approx(100e3)
     assert main(["pll", str(EXAMPLES / "vhf_single_conversion.yaml")]) == 2
     assert main(["blocks"]) == 0 and "loop_filter" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- fractional-N, a real charge pump, offset loops
+from hetsim import Filter  # noqa: E402
+from hetsim.fracn import detector_drive, mash_noise_dbc, modulator_sequence, smooth_psd  # noqa: E402
+
+
+def test_accumulator_is_a_sawtooth():
+    e, repeats = modulator_sequence(Fraction(1, 4), 1)
+    assert repeats and e.tolist() == [-0.25, -0.5, -0.75, 0.0]          # edges early by up to a cycle, then caught up
+    e, repeats = modulator_sequence(Fraction(3, 8), 1)
+    assert len(e) == 8 and sorted(e) == [-k / 8 for k in range(7, -1, -1)]
+    assert modulator_sequence(Fraction(0), 3)[0].tolist() == [0.0]
+    # the same fraction in a larger modulus is the same pattern for a plain accumulator
+    assert np.array_equal(modulator_sequence(Fraction(1, 4), 1, modulus=64)[0][:4], e[:0].tolist() or [-0.25, -0.5, -0.75, 0.0])
+    with pytest.raises(ValueError, match="can't make"):
+        modulator_sequence(Fraction(1, 3), 1, modulus=64)
+
+
+def test_mash_keeps_the_average_and_bounds_the_error():
+    for order in (1, 2, 3):
+        e, repeats = modulator_sequence(Fraction(123, 1000), order)
+        assert repeats and len(e) in (1000, 2000, 4000)
+        assert abs(e[-1] - e[0]) < 2 ** order and np.ptp(e) <= 2 ** order      # a few cycles, never drifting
+
+
+@pytest.mark.parametrize("order", [2, 3])
+def test_mash_noise_is_the_textbook_shape(order):
+    """A long pattern through an ideal detector: (2 pi)^2 / (12 f_pd) (2 sin(pi f / f_pd))^(2 (order - 1))."""
+    f_pd, n = 1e5, 1100 + 12345 / 65521
+    e, repeats = modulator_sequence(Fraction(12345, 65521), order)
+    assert not repeats
+    d = detector_drive(1e-3, f_pd, n * f_pd, e, repeats)
+    assert d.kappa == pytest.approx(1) and not d.lines
+    at = np.array([1e3, 3e3, 1e4, 3e4])
+    kd = 1e-3 / (2 * math.pi)
+    got = 10 * np.log10(smooth_psd(d.noise_f, d.noise_psd, at, 1.3) * (n / kd) ** 2 / 2)
+    assert got == pytest.approx(mash_noise_dbc(at, f_pd, order), abs=2.0)
+
+
+def frac_synth(n="1107.25", order=1, pd=None, **kw):
+    c = synth(pd=pd or PhaseDetector(icp_ma=1), **kw)
+    c.replace("ndiv", Divider(n=n, sd_order=order))
+    return c
+
+
+def test_first_order_fractional_spur():
+    """N + 1/4 from a plain accumulator: a sawtooth of one VCO cycle at a quarter of the comparison frequency.
+    Its fundamental is 2 pi / (4 sin(pi / 4)) rad at the VCO, through the loop's lowpass."""
+    c = frac_synth(noise=False)
+    r = c.simulate()
+    p = r.plls["vco"]
+    assert p.locked and p.freq == pytest.approx(110.725e6) and "accumulator, fraction 1/4" in p.modulator
+    beta = 2 * math.pi / (4 * math.sin(math.pi / 4)) * abs(p.closed_loop(25e3)[0])
+    want = 20 * math.log10(jv(1, beta) / jv(0, beta))        # against the carrier that is left
+    f, dbc = p.spurs()[0]
+    assert f == pytest.approx(25e3) and dbc == pytest.approx(want, abs=0.05)
+    out = r["vco.out"]
+    assert out.get("LO + REF/400").freq == pytest.approx(110.75e6)           # a quarter of REF/100
+    assert out.power("LO + REF/400") - out.power("LO") == pytest.approx(want, abs=0.05)
+    assert "fractional spurs" in p.summary()
+    td = c.simulate_td(fmax="300MHz")
+    assert td.plan.resolution == pytest.approx(25e3)                         # the grid takes the fraction in
+    sp = td.spectrum("vco.out")
+    assert sp.power_at(110.75e6) - sp.power_at(110.725e6) == pytest.approx(want, abs=0.2)
+
+
+def test_ideal_fraction_has_no_spurs():
+    r = frac_synth(order=None, noise=False).simulate()
+    assert r.plls["vco"].freq == pytest.approx(110.725e6) and [t.label for t in r["vco.out"]] == ["LO"]
+
+
+def test_higher_order_modulators_move_the_noise_out():
+    """At an offset well inside the comparison frequency, each order of shaping lowers the modulator's noise."""
+    def noise(order, f):
+        p = frac_synth("1107.1234567", order, lf=LoopFilter(order=3, bw="2kHz")).pll("vco")
+        return p.phase_noise(f, "modulator")
+    assert noise(3, 300) < noise(2, 300) - 15
+    # and what MASH 1-1-1 leaves is the textbook density through the loop's lowpass
+    p = frac_synth("1107.1234567", 3, lf=LoopFilter(order=3, bw="2kHz")).pll("vco")
+    for f in (2e3, 1e4):
+        want = mash_noise_dbc(f, 1e5, 3) + 20 * math.log10(abs(p.closed_loop(f)[0]))
+        assert p.phase_noise(f, "modulator") == pytest.approx(want, abs=2.5)
+    assert p.phase_noise(1e4) == pytest.approx(p.phase_noise(1e4, "modulator"), abs=0.5)     # it is the loop's noise there
+    assert "not repeating" in p.modulator
+
+
+def test_pump_mismatch_folds_modulator_noise_into_the_loop():
+    ideal = frac_synth("1107.1234567", 3).pll("vco")
+    bent = frac_synth("1107.1234567", 3, pd=PhaseDetector(icp_ma=1, mismatch_pct=10)).pll("vco")
+    assert ideal.kappa == pytest.approx(1) and bent.kappa == pytest.approx(1, abs=0.01)
+    assert abs(bent.tau0) > 1e-10                              # it sits off zero, where the two pumps balance
+    assert bent.phase_noise(300, "modulator") > ideal.phase_noise(300, "modulator") + 20
+    assert bent.phase_noise(3e4, "modulator") == pytest.approx(ideal.phase_noise(3e4, "modulator"), abs=3)
+    # a short pattern is lines, not noise; the fold raises what lies inside the loop just the same
+    short = lambda pd: frac_synth("1107.01", 3, noise=False, pd=pd).pll("vco")  # noqa: E731
+    assert "repeating every 200 cycles" in short(PhaseDetector(icp_ma=1)).modulator
+    assert (short(PhaseDetector(icp_ma=1, mismatch_pct=10)).phase_noise(1e3, "modulator")
+            > short(PhaseDetector(icp_ma=1)).phase_noise(1e3, "modulator") + 20)
+
+
+def test_mismatch_and_on_time_make_a_reference_spur():
+    """Integer-N: mismatch x on time is charge every cycle, cancelled by a pulse beside it. That doublet's
+    harmonic k is 2 pi k * mismatch * icp * (on time * f_pd)^2, so it matters at high comparison frequencies."""
+    pd = PhaseDetector(icp_ma=1, mismatch_pct=5, on_time_ns=2)
+    assert pd.ripple(10e6)[0] == pytest.approx((10e6, 2 * math.pi * 0.05 * 1e-3 * (2e-9 * 10e6) ** 2))
+    assert pd.ripple(10e6)[1][1] == pytest.approx(2 * pd.ripple(10e6)[0][1])
+    assert pd.ripple(100e3)[0][1] == pytest.approx(pd.ripple(10e6)[0][1] / 1e4)           # 100 times slower: 80 dB less
+    both = PhaseDetector(icp_ma=1, mismatch_pct=5, on_time_ns=2, leakage_na=100)
+    assert both.ripple(10e6)[0][1] == pytest.approx(math.hypot(200e-9, pd.ripple(10e6)[0][1]))   # in quadrature
+    c = synth(noise=False, pd=pd)
+    p = c.pll("vco")
+    assert p.locked and p.kappa == pytest.approx(0.975)        # it sits on the down pump's side, 2.5 % short
+    assert p.tau0 == pytest.approx(-0.05 * 2e-9 / 0.975)       # ...by enough to cancel mismatch x on time
+    assert p.spurs()[0][0] == pytest.approx(100e3)
+
+
+def test_dead_zone():
+    dead = PhaseDetector(icp_ma=1, dead_zone_ps=50)
+    r = synth(noise=False, pd=dead).simulate()
+    p = r.plls["vco"]
+    assert not p.locked and p.kappa == 0 and "dead zone of 50 ps swallows the loop" in r.warning_text()
+    # leakage holds the error outside the dead zone: the pump has to make it up every cycle
+    held = synth(noise=False, pd=PhaseDetector(icp_ma=1, dead_zone_ps=50, leakage_na=1)).pll("vco")
+    assert held.locked and held.kappa == pytest.approx(1) and held.tau0 == pytest.approx(50e-12 + 1e-9 / 1e-3 / 100e3)
+    # the loop's own noise carries the error across it some of the time: gain in proportion, and a narrower loop
+    noisy = synth(pd=dead, lf=LoopFilter(order=2, c1="2.69nF", c2="17.6nF", r2="4.79k")).pll("vco")
+    ideal = synth(pd=PhaseDetector(icp_ma=1), lf=LoopFilter(order=2, c1="2.69nF", c2="17.6nF", r2="4.79k")).pll("vco")
+    assert 0 < noisy.kappa < 0.9 and noisy.bandwidth < ideal.bandwidth
+    # a fractional divider's pattern is far larger than the dead zone, and hardly notices
+    assert frac_synth("1107.123", 3, pd=dead, noise=False).pll("vco").kappa > 0.97
+
+
+def test_dead_zone_and_mismatch_in_the_transient():
+    p = synth(noise=False, pd=PhaseDetector(icp_ma=1, dead_zone_ps=500, leakage_na=1, mismatch_pct=10)).pll("vco")
+    tr = p.transient(start="100MHz")
+    assert tr.locked and tr.freq[-1] == pytest.approx(110.7e6, rel=1e-7)
+    # it settles to the standing error the pump needs: outside the dead zone by the leakage, on the up pump
+    want = 2 * math.pi * 100e3 * (500e-12 + (1e-9 / 100e3) / (1e-3 * 1.05))
+    assert tr.phase_error[-1] == pytest.approx(want, rel=0.02) and tr.phase_error[0] == pytest.approx(want, rel=1e-6)
+
+
+def offset_loop(vco=None, n=5):
+    """The VCO mixed with a 1 GHz oscillator; the difference, divided by n, against a 10 MHz reference."""
+    c = Circuit("offset")
+    c.add("ref", Source(freq="10MHz", power=0, name="REF"))
+    c.add("lo2", Source(tones=[{"name": "OFF", "freq": "1GHz", "power": 7,
+                                "phase_noise": [[1e3, -110], [1e5, -140], [1e7, -160]]}]))
+    c.add("pd", PhaseDetector())
+    c.add("lf", LoopFilter(order=3, bw="200kHz"))
+    c.add("vco", VCO(name="LO", power_dbm=10, kvco="20MHz", phase_noise=[[1e4, -85], [1e6, -130], [1e7, -150]],
+                     **(vco or dict(f0="1.04GHz", fmin="1.01GHz", fmax="1.09GHz"))))
+    c.add("spl", Splitter())
+    c.add("mix", Mixer(conversion_loss_db=7))
+    c.add("iff", Filter("lowpass", "butter", 5, fc="200MHz"))
+    c.add("div", Divider(n=n))
+    c.add("load", Load())
+    c.chain("ref", "pd", "lf", "vco", "spl")
+    c.connect("spl.a", "load")
+    c.connect("spl.b", "mix.rf")
+    c.connect("lo2", "mix.lo")
+    c.chain("mix", "iff", "div")
+    c.connect("div", "pd.fb")
+    return c
+
+
+def test_offset_loop_locks_above_the_offset_oscillator():
+    c = offset_loop()
+    r = c.simulate()
+    p = r.plls["vco"]
+    assert p.locked and not r.warnings and p.freq == pytest.approx(1.05e9)       # (1.05 - 1) GHz / 5 = 10 MHz
+    assert p.n == pytest.approx(5) and p.offset == pytest.approx(-200e6) and not p.inverted
+    assert p.feedback == pytest.approx({"vco": 0.2, "lo2": -0.2}) and "LO/5 - OFF/5 at pd: an offset loop" in p.summary()
+    fb = r.incident("pd.fb").strongest(1)[0]
+    assert fb.label == "LO/5 - OFF/5" and fb.freq == pytest.approx(10e6)
+    # the loop gain is the divider's 5, not f_vco / f_pd = 105: a 1 Hz step at the VCO is 0.2 Hz at the detector
+    assert p.bandwidth == pytest.approx(200e3, rel=1e-6)
+    tr = p.transient()
+    assert tr.locked and tr.freq[-1] == pytest.approx(1.05e9, rel=1e-9)
+    # inside the loop the VCO takes the offset oscillator's noise as it is, and the reference's times 5
+    assert p.phase_noise(1e3, "lo2") == pytest.approx(-110, abs=0.2)
+    assert p.phase_noise(1e7, "vco") == pytest.approx(-150, abs=0.2)
+
+
+def test_offset_loop_below_and_ambiguous():
+    low = offset_loop(dict(f0="0.96GHz", fmin="0.91GHz", fmax="0.99GHz")).pll("vco")
+    assert low.locked and low.freq == pytest.approx(0.95e9) and low.inverted
+    assert "the VCO on the low side" in low.summary()
+    assert low.transient().freq[-1] == pytest.approx(0.95e9, rel=1e-9)
+    r = offset_loop(dict(f0="1.0GHz")).simulate()               # no range: either side would do
+    assert "could lock at 950 MHz or 1.05 GHz" in r.warning_text() and r.plls["vco"].locked
+
+
+def test_viewer_knows_the_new_parameters():
+    from hetsim.viewer import ViewerModel, describe
+    c = frac_synth("1107.25", 3, pd=PhaseDetector(icp_ma=1, mismatch_pct=5, on_time_ns=2))
+    m = ViewerModel.from_circuit(c)
+    assert m.default_resolution == pytest.approx(12.5e3)       # MASH 1-1-1 on 1/4 repeats every 8 cycles of 100 kHz
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(m.base)}
+    assert g["ndiv"]["sd_order"]["kind"] == "int" and g["ndiv"]["sd_order"]["value"] == 3
+    assert g["ndiv"]["n"]["kind"] == "number" and g["ndiv"]["n"]["value"] == 1107.25
+    assert g["pd"]["mismatch_pct"]["unit"] == "%" and g["pd"]["dead_zone_ps"]["when"] == {"mode": ["pfd"]}
+    assert not g["pd"]["dead_zone_ps"]["enabled"] and g["pd"]["on_time_ns"]["value"] == 2
+    out = m.simulate({"probe": "vco.out", "solver": "tone"})
+    assert any(t["label"] == "LO + REF/800" for t in out["tone"])
+    m2 = ViewerModel.from_circuit(offset_loop())
+    assert "LO/5 - OFF/5 = 10 MHz" in m2.simulate({"probe": "spl.a", "solver": "tone"})["notes"][0]
+
+
+def test_fractional_example():
+    c, st = load(EXAMPLES / "pll_fractional_n.yaml")
+    r = c.simulate(st)
+    p = r.plls["vco"]
+    assert not r.warnings and p.locked and p.freq == pytest.approx(2415.625e6)
+    assert "MASH 1-1-1, fraction 5/16, repeating every 32 cycles" in p.modulator
+    spur = next(d for f, d in p.spurs() if f == pytest.approx(50e6 / 32))
+    out = r["split.a"]
+    assert out.power("LO + REF/32") - out.power("LO") == pytest.approx(spur, abs=0.05)
+    d = to_dict(c, st)
+    for spec in d["blocks"].values():          # without phase noise, which would share the spur's bin
+        spec.pop("phase_noise", None)
+        spec.pop("noise_floor_dbc_hz", None)
+        for t in spec.get("tones", []):
+            t.pop("phase_noise", None)
+    td = from_dict(d)[0].simulate_td(st)
+    assert td.plan.resolution == pytest.approx(50e6 / 32) and "<plan>" not in td.warnings     # the lines are on the grid
+    sp = td.spectrum("split.a")
+    assert sp.power_at(2415.625e6 + 50e6 / 32) - sp.power_at(2415.625e6) == pytest.approx(spur, abs=0.5)
+
+
+# ---------------------------------------------------------------- the schematic: flipped blocks, inputs and outputs
+def test_flip_and_port_roles_for_the_viewers(tmp_path):
+    from hetsim.viewer import ViewerModel
+    f = tmp_path / "synth.yaml"
+    f.write_text(SYNTH.read_text())
+    m = ViewerModel.from_file(f)
+    blocks = {b["name"]: b for b in m.info()["schematic"]["blocks"]}
+    assert blocks["ndiv"]["flip"] and not blocks["lf"]["flip"]            # the example draws its feedback right to left
+    assert blocks["pfd"]["outputs"] == ["out"] and blocks["vco"]["outputs"] == ["out"]
+    assert blocks["split"]["outputs"] == ["a", "b"] and blocks["mix"]["outputs"] == ["if"]
+    assert blocks["ref"]["outputs"] == ["out", "sweep"] and blocks["ifamp"]["outputs"] == ["out"]
+    info = m.edit({"op": "flip", "block": "lf", "layout": {"lf": {"x": 450, "y": 0}}})
+    assert {b["name"]: b for b in info["schematic"]["blocks"]}["lf"]["flip"]
+    assert "lf:    {x: 450, y: 0}" not in m.text and m.base["layout"]["lf"] == {"x": 450, "y": 0, "flip": True}
+    assert "# a crystal oscillator" in m.text and "# ndiv is flipped" in m.text      # the file's comments survive the edit
+    info = m.edit({"op": "flip", "block": "lf"})
+    assert not {b["name"]: b for b in info["schematic"]["blocks"]}["lf"]["flip"] and "flip" not in m.base["layout"]["lf"]
+    info = m.edit({"op": "move", "layout": {"ndiv": {"x": 500, "y": 140}}})
+    assert m.base["layout"]["ndiv"] == {"x": 500, "y": 140, "flip": True}     # moving keeps it flipped
+    with pytest.raises(Exception, match="no block"):
+        m.edit({"op": "flip", "block": "nothing"})
+    # flipping is drawing only: the circuit is the same
+    assert m.simulate({"probe": "split.a", "solver": "tone"})["notes"][0].startswith("vco: locked at 110.7 MHz")

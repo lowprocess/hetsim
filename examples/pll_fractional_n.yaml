@@ -1,0 +1,51 @@
+# A fractional-N synthesiser: 50 MHz at the detector, N = 48.3125, so the VCO sits at 2415.625 MHz, between
+# the 50 MHz steps an integer divider could reach. A third-order MASH modulator makes the fraction, and
+# the charge pump is a real one: its mismatch and on time fold the modulator's pattern into spurs.
+#   python -m hetsim pll examples/pll_fractional_n.yaml --noise        # lock, fractional and reference spurs, noise
+#   python -m hetsim run examples/pll_fractional_n.yaml -p split.a --min-dbm -130 --band 2.40GHz:2.43GHz
+#   python -m hetsim view examples/pll_fractional_n.yaml               # try sd_order, mismatch_pct and dead_zone_ps
+# 5/16 repeats every 32 cycles, so it shows as lines. A fraction such as 48.2517 runs for thousands of
+# cycles and shows as noise instead (examples/pll_example.py prints both).
+name: fractional-N synthesiser
+blocks:
+  ref:
+    type: source
+    tones:
+      - {name: REF, freq: 50MHz, power: 0, phase_noise: [[100Hz, -120], [1kHz, -145], [10kHz, -155], [1MHz, -160]]}
+  pfd:
+    type: phase_detector
+    mode: pfd
+    icp_ma: 2.5
+    noise_floor_dbc_hz: -225
+    mismatch_pct: 5         # the up pump over the down pump
+    on_time_ns: 1.5         # both conduct this long each cycle
+    leakage_na: 1
+  lf:    {type: loop_filter, order: 4, bw: 100kHz, phase_margin_deg: 50, pole_ratio: 0.6}
+  vco:
+    type: vco
+    name: LO
+    f0: 2.4GHz
+    kvco: 60MHz
+    fmin: 2.3GHz
+    fmax: 2.6GHz
+    power_dbm: 5
+    phase_noise: [[10kHz, -85], [100kHz, -110], [1MHz, -132], [10MHz, -152], [100MHz, -160]]
+  split: {type: splitter}
+  ndiv:  {type: divider, n: 48.3125, sd_order: 3}     # MASH 1-1-1; try sd_order 1, or n: 48.25
+  out:   {type: load}
+wires:
+  - [ref.out, pfd.ref]
+  - [pfd.out, lf.in]
+  - [lf.out, vco.tune]
+  - [vco.out, split.sum]
+  - [split.a, out.in]
+  - [split.b, ndiv.in]
+  - [ndiv.out, pfd.fb]
+layout:
+  ref:   {x: 0, y: 0}
+  pfd:   {x: 150, y: 0}
+  lf:    {x: 300, y: 0}
+  vco:   {x: 450, y: 0}
+  split: {x: 600, y: 0}
+  out:   {x: 750, y: 0}
+  ndiv:  {x: 370, y: 120, flip: true}
