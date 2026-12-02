@@ -702,6 +702,22 @@ it from the block palette and give it a file with **Save As**. The File menu has
 netlist editor first), Save As (Ctrl+Shift+S), Export netlist (with the current slider
 values), and Close (back to the start page). Saving as `.json` writes JSON.
 
+**Panels.** Every panel is a dock: Parameters, Netlist, Blocks (the palette), Schematic, Spectrum,
+X/Y plots, Waveform and Messages.
+
+- **Resize** by dragging the edge between two panels.
+- **Move** a panel by its title bar to another edge of the window, or beside or under another panel.
+- **Stack** panels by dropping one on another: they share the place as tabs.
+- **Float** a panel as a window of its own by dragging it off the main window, by double-clicking
+  its title bar or with the title bar's float button. A floating panel can go on another screen, and
+  it still follows the sliders. Dock it again the same way.
+- **Close** a panel with its title bar's button, and bring it back from the **View** menu, which
+  lists every panel. The toolbar's Schematic, Netlist and Blocks buttons show and hide theirs.
+- **View > Reset panel layout** puts everything back where the app first shows it.
+
+The arrangement and the window's size are remembered between runs. The Netlist panel starts as a tab
+behind Parameters, and the X/Y plots panel appears when the circuit has an X/Y plot block.
+
 A native window (PySide6) with everything the browser viewer below has: parameter
 sliders, schematic editor, spectrum and waveform, band sweeps, RBW trace and phase
 noise, the netlist text editor. It needs no server and no browser: the window drives
@@ -848,7 +864,9 @@ amplifier's OP1dB, have a checkbox that switches them in or out.
     from the text editor.
 
   Wheel zooms, dragging the background pans, and F or a background double-click fits
-  the view. Drag the panel's bottom edge to resize it.
+  the view. Drag the panel's bottom edge to resize it. The parameter column's right edge and the
+  waveform strip's top edge drag the same way, and all three sizes are remembered. The browser's
+  panels stay where they are; for panels that move, stack and float, use the desktop app.
 
   Edits change only the affected parts of the netlist text, so your comments stay.
   A `chain:` is kept until one of its links is rewired; then it's written out as
@@ -936,7 +954,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 ## Tests
 
-`pytest tests` runs 474 checks. They compare against hand-calculated values:
+`pytest tests` runs 475 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add

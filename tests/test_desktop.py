@@ -518,3 +518,68 @@ def test_palette_and_family_colours(app, tmp_path):
         assert w.palette.isVisible()
     finally:
         _dispose(w, app)
+
+
+def test_panels_dock_float_and_come_back(app, tmp_path):
+    """Every panel is a dock: it can float as its own window, share a place as a tab, be closed and reopened,
+    and the arrangement is kept for the next window."""
+    from hetsim.desktop.app import MainWindow
+
+    def window():
+        m = ViewerModel.from_file(VHF)
+        m.sweep_workers = 1
+        w = MainWindow(m, sync=True, settings=_settings(tmp_path))
+        w.resize(1400, 900)
+        w.show()
+        app.processEvents()
+        return w
+
+    w = window()
+    try:
+        assert set(w.docks) == {"params", "netlist", "blocks", "schematic", "spectrum", "xy", "waveform", "messages"}
+        assert not w.pages.isVisible()                                   # the panels have the whole window
+        shown = {k for k, d in w.docks.items() if d.isVisible()}
+        assert shown == {"params", "blocks", "schematic", "spectrum", "waveform", "messages"}   # no X/Y plot in this circuit
+        assert [a.text() for a in w.view_menu.actions() if a.text()][-1] == "&Reset panel layout"
+        # the toolbar's buttons and the panels follow each other
+        w.ed_btn.click()
+        assert w.docks["netlist"].isVisible() and w.editor.isVisible()
+        assert w.tabifiedDockWidgets(w.docks["params"]) == [w.docks["netlist"]]     # a tab behind the parameters
+        w.docks["netlist"].toggleViewAction().trigger()                  # closed from the View menu
+        assert not w.docks["netlist"].isVisible() and not w.ed_btn.isChecked()
+        w.sch_btn.click()
+        assert not w.docks["schematic"].isVisible()
+        w.sch_btn.click()
+        assert w.docks["schematic"].isVisible()
+        # float the spectrum: it is a window of its own and still follows the sliders
+        w.docks["spectrum"].setFloating(True)
+        app.processEvents()
+        assert w.docks["spectrum"].isFloating() and w.docks["spectrum"].isWindow() and w.plot.isVisible()
+        w.panel.show_block("lna")
+        row = w.panel.rows[("lna", "gain_db")]
+        row.edit.setText("21")
+        row._typed()
+        assert w.plot.isVisible() and "LO - RF" in [t["label"] for t in w.vs.data["tone"]]
+        w.docks["spectrum"].grab()
+        w.tabifyDockWidget(w.docks["schematic"], w.docks["waveform"])    # and stack the waveform on the schematic
+        w.close()
+        app.processEvents()
+    finally:
+        _dispose(w, app)
+    w = window()
+    try:        # the next window opens the way the last one was left
+        assert w.docks["spectrum"].isFloating()
+        assert w.tabifiedDockWidgets(w.docks["schematic"]) == [w.docks["waveform"]]
+        w.reset_layout()
+        app.processEvents()
+        assert not w.docks["spectrum"].isFloating() and w.tabifiedDockWidgets(w.docks["schematic"]) == []
+        assert not w.docks["netlist"].isVisible() and not w.ed_btn.isChecked()
+        # back to the start page and in again: the panels step aside and return as they were
+        w.docks["messages"].close()
+        w.close_model()
+        assert w.pages.isVisible() and not any(d.isVisible() for d in w.docks.values())
+        w.new_circuit()
+        app.processEvents()
+        assert not w.pages.isVisible() and w.docks["spectrum"].isVisible() and not w.docks["messages"].isVisible()
+    finally:
+        _dispose(w, app)

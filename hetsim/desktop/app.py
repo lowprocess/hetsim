@@ -14,7 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
-                               QLineEdit, QMainWindow, QMessageBox, QPushButton, QSlider, QSpinBox, QSplitter,
+                               QDockWidget, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSlider, QSpinBox,
                                QStackedWidget, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from ..viewer.model import FileChangedError, NetlistTextError, ViewerModel, dump_text
@@ -29,6 +29,7 @@ from .start import StartPage
 
 NETLISTS = "Netlists (*.yaml *.yml *.json);;All files (*)"
 RECENT_MAX = 10
+LAYOUT_VERSION = 1      # of the panels' saved arrangement: raise it when the set of panels changes
 RBWS = ["off", "1 kHz", "3 kHz", "10 kHz", "30 kHz", "100 kHz", "300 kHz", "1 MHz", "3 MHz"]
 INTERP = [("0", "no interpolation"), ("lin4", "linear ×4"), ("lin8", "linear ×8"),
           ("pchip4", "smooth ×4"), ("pchip8", "smooth ×8"), ("pchip16", "smooth ×16")]
@@ -55,6 +56,8 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
         self.setAcceptDrops(True)
         self._build()
+        if self.settings.value("geometry"):
+            self.restoreGeometry(self.settings.value("geometry"))
         if model is not None:
             self.set_model(model)
         else:
@@ -63,6 +66,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ layout
     def _build(self):
         tb = QToolBar("view")
+        tb.setObjectName("view")
         tb.setMovable(False)
         self.addToolBar(tb)
         tb.addWidget(QLabel(" Port "))
@@ -105,18 +109,18 @@ class MainWindow(QMainWindow):
         self.sch_btn = QPushButton("Schematic")
         self.sch_btn.setCheckable(True)
         self.sch_btn.setChecked(True)
-        self.sch_btn.toggled.connect(lambda on: self.sch_panel.setVisible(on))
+        self.sch_btn.setToolTip("Show or hide the schematic panel")
         tb.addWidget(self.sch_btn)
         self.ed_btn = QPushButton("Netlist")
         self.ed_btn.setCheckable(True)
         self.ed_btn.setToolTip("Edit the netlist source")
-        self.ed_btn.toggled.connect(lambda on: self.left.setCurrentIndex(1 if on else 0))
         tb.addWidget(self.ed_btn)
         self.view_bar = tb
         self._menus()
 
         self.addToolBarBreak()
         self.swbar = QToolBar("band sweep")
+        self.swbar.setObjectName("sweep")
         self.swbar.setMovable(False)
         self.addToolBar(self.swbar)
         self.sw_show = QCheckBox("Band sweep")
@@ -192,8 +196,6 @@ class MainWindow(QMainWindow):
         for a in self.sw_out_acts:
             a.setVisible(False)
 
-        split = QSplitter(Qt.Orientation.Horizontal)
-        self.left = QStackedWidget()
         self.panel = ParamPanel()
         self.panel.changed.connect(self.simulate)
         self.panel.touched.connect(self._touched)
@@ -217,11 +219,7 @@ class MainWindow(QMainWindow):
         pl.addWidget(self.pull, 0, Qt.AlignmentFlag.AlignLeft)
         self.pull_box.hide()
         self.editor.layout().insertWidget(2, self.pull_box)
-        self.left.addWidget(self.panel)
-        self.left.addWidget(self.editor)
-        split.addWidget(self.left)
 
-        right = QSplitter(Qt.Orientation.Vertical)
         self.sch_panel = QWidget()
         sv = QVBoxLayout(self.sch_panel)
         sv.setContentsMargins(0, 0, 0, 0)
@@ -249,15 +247,7 @@ class MainWindow(QMainWindow):
         self.sch = SchematicView()
         self.palette = BlockPalette()
         self.palette.chosen.connect(self.sch.add_block_at_centre)
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        body.addWidget(self.palette)
-        body.addWidget(self.sch, 1)
-        sv.addLayout(body, 1)
-        self.pal_btn.toggled.connect(self._show_palette)
-        self.pal_btn.setChecked(self.settings.value("palette", True, type=bool))
-        self.palette.setVisible(self.pal_btn.isChecked())
+        sv.addWidget(self.sch, 1)
         self.sch.op.connect(self.sch_op)
         self.sch.probeClicked.connect(self.set_probe)
         self.sch.blockClicked.connect(self.panel.show_block)
@@ -267,38 +257,59 @@ class MainWindow(QMainWindow):
         self.flip_btn.clicked.connect(self.sch.flip_selected)
         self.undo_btn.clicked.connect(self.do_undo)
         fit.clicked.connect(self.sch.fit)
-        right.addWidget(self.sch_panel)
         self.plot = SpectrumPlot(self.vs)
         self.plot.trackClicked.connect(lambda lab: self.set_sw_sel(None if lab == self.vs.sw_sel else lab))
-        right.addWidget(self.plot)
         self.wave = WaveformPlot(self.vs)
         self.xy_tabs = QTabWidget()
         self.xy_tabs.setDocumentMode(True)
-        self.xy_tabs.setVisible(False)
         self.xy_title = QLabel()
         self.xy_title.setStyleSheet("color: gray; padding-right: 8px")
         self.xy_tabs.setCornerWidget(self.xy_title, Qt.Corner.TopRightCorner)
         self.xy_tabs.currentChanged.connect(lambda _: self._update_xy())
-        right.addWidget(self.xy_tabs)
-        right.addWidget(self.wave)
         self.msgs = QLabel()
         self.msgs.setWordWrap(True)
         self.msgs.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.msgs.setContentsMargins(8, 2, 8, 2)
-        right.addWidget(self.msgs)
-        right.setSizes([290, 400, 220, 130, 40])
-        right.setStretchFactor(1, 1)
-        split.addWidget(right)
-        split.setSizes([360, 1040])
-        split.setStretchFactor(1, 1)
+        self.msgs.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.start = StartPage()
         self.start.newRequested.connect(self.new_circuit)
         self.start.openRequested.connect(self.open_dialog)
         self.start.openPath.connect(self.open_path)
+        # The start page is the central widget. With a circuit open it is hidden, and the panels, every one a
+        # dock, have the whole window: each can be dragged to another edge, stacked as a tab on another,
+        # resized against its neighbours, closed, or pulled off as a window of its own.
         self.pages = QStackedWidget()
         self.pages.addWidget(self.start)
-        self.pages.addWidget(split)
+        self.pages.addWidget(QWidget())
         self.setCentralWidget(self.pages)
+        self.setDockNestingEnabled(True)
+        self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowNestedDocks
+                            | QMainWindow.DockOption.AllowTabbedDocks | QMainWindow.DockOption.GroupedDragging)
+        self.docks: dict[str, QDockWidget] = {}
+        for key, title, widget in (("params", "Parameters", self.panel), ("netlist", "Netlist", self.editor),
+                                   ("blocks", "Blocks", self.palette), ("schematic", "Schematic", self.sch_panel),
+                                   ("spectrum", "Spectrum", self.plot), ("xy", "X/Y plots", self.xy_tabs),
+                                   ("waveform", "Waveform", self.wave), ("messages", "Messages", self.msgs)):
+            d = QDockWidget(title, self)
+            d.setObjectName(key)            # what a saved layout knows it by
+            d.setWidget(widget)
+            self.docks[key] = d
+        # the toolbar's buttons show and hide their panels, and follow them when closed some other way
+        for btn, key in ((self.sch_btn, "schematic"), (self.ed_btn, "netlist"), (self.pal_btn, "blocks")):
+            btn.toggled.connect(lambda on, k=key: self._show_dock(k, on))
+            self.docks[key].toggleViewAction().toggled.connect(btn.setChecked)
+        for key in self.docks:              # View: each panel shown or hidden, and the way back
+            a = self.docks[key].toggleViewAction()
+            a.setStatusTip(f"Show or hide the {self.docks[key].windowTitle()} panel")
+            self.view_menu.addAction(a)
+        self.view_menu.addSeparator()
+        a = QAction("&Reset panel layout", self)
+        a.setStatusTip("Put every panel back where the app first shows it")
+        a.triggered.connect(self.reset_layout)
+        self.view_menu.addAction(a)
+        self._layout_default()
+        self._saved_layout = None           # the docks' arrangement while the start page is showing
+        self._xy_shown = False
 
         self.status = QLabel()
         self.busy = QLabel()
@@ -332,6 +343,7 @@ class MainWindow(QMainWindow):
         self.close_act = act("&Close", QKeySequence.StandardKey.Close, self.close_model, "Back to the start page")
         act("&Quit", QKeySequence.StandardKey.Quit, self.close)
         self._refresh_recent()
+        self.view_menu = self.menuBar().addMenu("&View")     # filled once the panels exist
         tools = self.menuBar().addMenu("&Analysis")
         a = QAction("&Noise figure, VSWR, budget and PLL…", self)
         a.setStatusTip("Noise figure, port match, receiver budget, parameter sweeps, Monte Carlo and phase-locked loops")
@@ -650,7 +662,9 @@ class MainWindow(QMainWindow):
                     w.deleteLater()
                 for n in names:
                     self.xy_tabs.addTab(XYView(self.vs, n), n)
-        self.xy_tabs.setVisible(bool(names))
+        if bool(names) != self._xy_shown:      # the panel comes and goes with the circuit's X/Y plot blocks
+            self._xy_shown = bool(names)
+            self.docks["xy"].setVisible(self._xy_shown)
         for i, r in enumerate(recs):
             self.xy_tabs.setTabToolTip(i, r.get("title") or r.get("note") or "")
             self.xy_tabs.setTabText(i, r["name"])
@@ -776,16 +790,30 @@ class MainWindow(QMainWindow):
             self.sw_place.setCurrentIndex(0)
         for a in self.sw_out_acts:
             a.setVisible(False)
-        self.ed_btn.setChecked(False)
         self.editor.show_note(None)
         self._workspace(True)
+        self.ed_btn.setChecked(False)
         self.load_model(model.info(), first=True)
         if model.source_path:
             self._remember(model.source_path)
         return True
 
     def _workspace(self, on: bool):
+        was = self.pages.currentIndex() == 1
         self.pages.setCurrentIndex(1 if on else 0)
+        if on and not was:           # the panels take the window over from the start page
+            self.pages.hide()
+            state = self._saved_layout or self.settings.value("layout")
+            if not (state and self.restoreState(state, LAYOUT_VERSION)):
+                self._layout_default()
+            self.docks["xy"].setVisible(self._xy_shown)
+            self._sync_dock_buttons()
+        elif was and not on:         # ...and give it back, keeping their arrangement for next time
+            self._saved_layout = self.saveState(LAYOUT_VERSION)
+            for d in self.docks.values():
+                d.hide()
+            self.pages.show()
+        self.view_menu.setEnabled(on)
         self.view_bar.setVisible(on)
         if not on:
             self.swbar.setVisible(False)
@@ -911,15 +939,71 @@ class MainWindow(QMainWindow):
         Path(path).write_text(dump_text(d, "json" if path.lower().endswith(".json") else "yaml"))
         self.statusBar().showMessage(f"exported to {path}", 5000)
 
-    def _show_palette(self, on: bool):
-        self.palette.setVisible(on)
-        self.settings.setValue("palette", on)
+    # ------------------------------------------------------------ panels
+    def _show_dock(self, key: str, on: bool):
+        d = self.docks[key]
+        if self.pages.currentIndex() != 1 or d.toggleViewAction().isChecked() == on:
+            return
+        d.setVisible(on)
+        if on:
+            d.raise_()                # in front, where it shares a place with other tabs
+
+    def _sync_dock_buttons(self):
+        for btn, key in ((self.sch_btn, "schematic"), (self.ed_btn, "netlist"), (self.pal_btn, "blocks")):
+            with QSignalBlocker(btn):
+                btn.setChecked(self.docks[key].toggleViewAction().isChecked())
+
+    def _layout_default(self):
+        """The panels as the app first shows them: parameters down the left with the netlist as a tab behind,
+        and to their right the schematic with its palette, the spectrum, X/Y plots, waveform and messages."""
+        d = self.docks
+        for dock in d.values():
+            dock.setFloating(False)
+            self.removeDockWidget(dock)
+        left, right, down, across = (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea,
+                                     Qt.Orientation.Vertical, Qt.Orientation.Horizontal)
+        self.addDockWidget(left, d["params"])
+        self.tabifyDockWidget(d["params"], d["netlist"])
+        self.addDockWidget(right, d["blocks"])
+        column = ["blocks", "spectrum", "xy", "waveform", "messages"]
+        for above, below in zip(column, column[1:]):
+            self.splitDockWidget(d[above], d[below], down)
+        self.splitDockWidget(d["blocks"], d["schematic"], across)
+        for key, dock in d.items():
+            dock.setVisible(key not in ("netlist", "xy"))
+        d["params"].raise_()
+        self._default_sizes()
+        QTimer.singleShot(0, self, self._default_sizes)      # again once the window has laid them out
+
+    def _default_sizes(self):
+        d, w, h = self.docks, max(self.width(), 900), max(self.height(), 600)
+        if any(dock.isFloating() for dock in d.values()):     # the user has since rearranged them
+            return
+        side = min(360, w // 3)
+        self.resizeDocks([d["params"], d["spectrum"]], [side, w - side], Qt.Orientation.Horizontal)
+        self.resizeDocks([d["blocks"], d["schematic"]], [190, w - side - 190], Qt.Orientation.Horizontal)
+        self.resizeDocks([d[k] for k in ("schematic", "spectrum", "waveform", "messages")],
+                         [int(h * 0.30), int(h * 0.42), int(h * 0.16), 56], Qt.Orientation.Vertical)
+
+    def reset_layout(self):
+        """Put every panel back where the app first shows it."""
+        self._layout_default()
+        self.docks["xy"].setVisible(self._xy_shown)
+        self._sync_dock_buttons()
+
+    def _keep_layout(self):
+        if self.pages.currentIndex() == 1:
+            self._saved_layout = self.saveState(LAYOUT_VERSION)
+        if self._saved_layout is not None:
+            self.settings.setValue("layout", self._saved_layout)
+        self.settings.setValue("geometry", self.saveGeometry())
 
     def closeEvent(self, e):
         if self.model is not None and self.editor.modified() and QMessageBox.question(
                 self, "Quit", "The netlist editor has changes that aren't applied. Quit anyway?") != QMessageBox.StandardButton.Yes:
             e.ignore()
             return
+        self._keep_layout()
         self.runner.stop()
         from ..analysis import shutdown_pool
         shutdown_pool()
