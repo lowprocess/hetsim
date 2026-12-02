@@ -481,3 +481,40 @@ def test_flip_in_the_window(app, tmp_path):
         assert not w.sch.blocks["lf"].flip and "flip" not in w.model.base["layout"]["lf"]
     finally:
         _dispose(w, app)
+
+
+def test_palette_and_family_colours(app, tmp_path):
+    from hetsim.desktop import theme
+    from hetsim.desktop.app import MainWindow
+    from hetsim.desktop.palette import block_pixmap
+    from hetsim.viewer.model import ADD_DEFAULTS
+    assert theme.family("mixer").name() in ("#f47230", "#e76624") and theme.family("nothing") == theme.family("passive")
+    assert theme.tint(theme.family("mixer")).lightness() != theme.family("mixer").lightness()    # a tint, not the hue
+    f = tmp_path / "rx.yaml"
+    f.write_text(VHF.read_text())
+    m = ViewerModel.from_file(f)
+    m.sweep_workers = 1
+    w = MainWindow(m, sync=True, settings=_settings(tmp_path))
+    w.resize(1400, 900)
+    w.show()
+    app.processEvents()
+    try:
+        assert w.pal_btn.isChecked() and w.palette.isVisible()
+        assert sorted(w.palette.tiles) == sorted(ADD_DEFAULTS)           # every block type has a tile
+        assert w.palette.tiles["vco"].family == "oscillator" and w.palette.tiles["comb"].family == "frequency"
+        assert not block_pixmap("vco", "oscillator").toImage().allGray()  # painted in its family's colour
+        assert w.sch.blocks["lna"].b["family"] == "amplifier"
+        w.grab()
+        n = len(w.sch.blocks)
+        w.palette.tiles["divider"].click()                                # a click adds one at the centre
+        app.processEvents()
+        assert len(w.sch.blocks) == n + 1 and "div1" in w.sch.blocks and w.sch.blocks["div1"].isSelected()
+        w.sch.add_block_at("comb", QPointF(400, -200))                    # a drop places one where it lands
+        app.processEvents()
+        assert w.model.base["layout"]["comb1"] == {"x": 360, "y": -220}   # centred on the drop, on the grid
+        w.pal_btn.click()
+        assert not w.palette.isVisible()
+        w.pal_btn.click()
+        assert w.palette.isVisible()
+    finally:
+        _dispose(w, app)

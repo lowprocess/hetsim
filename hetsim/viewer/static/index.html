@@ -12,6 +12,9 @@
   --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a;
   --accent: #2a78d6; --warn: #b97700; --error: #d03b3b;
   --select: rgba(42,120,214,0.12);
+  /* block families, in their fixed order: oscillators, mixers, filters, amplifiers, loop, instruments, frequency */
+  --fam-oscillator: #257de0; --fam-mixer: #f47230; --fam-filter: #00b894; --fam-amplifier: #f2a600;
+  --fam-loop: #ee7fac; --fam-instrument: #008a17; --fam-frequency: #6a4ce2; --fam-passive: #85847f;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -22,6 +25,8 @@
     --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70;
     --accent: #3987e5; --warn: #e0a320; --error: #e66767;
     --select: rgba(57,135,229,0.18);
+    --fam-oscillator: #338ced; --fam-mixer: #e76624; --fam-filter: #00a888; --fam-amplifier: #d28e05;
+    --fam-loop: #e24d8b; --fam-instrument: #0aac23; --fam-frequency: #9887ef; --fam-passive: #8c8b84;
     color-scheme: dark;
   }
 }
@@ -112,16 +117,31 @@ summary .type { color: var(--text-muted); font-weight: 400; }
 .schbar { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
 .schbar select, .schbar button { font-size: 12px; padding: 2px 6px; }
 .schbar .hint2 { margin-left: auto; min-width: 0; color: var(--text-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#sch { flex: 1; width: 100%; min-height: 0; display: block; touch-action: none; outline: none; user-select: none; cursor: grab; }
+#schbody { flex: 1; min-height: 0; display: flex; }
+#sch { flex: 1; min-width: 0; min-height: 0; display: block; touch-action: none; outline: none; user-select: none; cursor: grab; }
+/* the block palette: every block type by family, each family in its colour */
+#palette { width: 168px; flex: none; overflow-y: auto; border-right: 1px solid var(--border); padding: 4px 6px 8px; font-size: 11px; }
+#schp.nopal #palette { display: none; }
+#palette h3 { margin: 6px 0 3px; font-size: 11px; font-weight: 600; color: var(--text-secondary); display: flex; align-items: center; gap: 5px; }
+#palette h3::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--fam); flex: none; }
+#palette .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+#palette .tile { display: flex; flex-direction: column; align-items: center; gap: 0; padding: 2px 2px 3px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface-2); color: var(--text-primary); font-size: 10.5px; line-height: 1.15; cursor: grab; }
+#palette .tile:hover { border-color: var(--fam); }
+#palette .tile svg { width: 44px; height: 33px; pointer-events: none; }
+#palette .tile span { text-align: center; overflow-wrap: anywhere; }
 #sch:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
 #schresize { position: absolute; left: 0; right: 0; bottom: -2px; height: 8px; cursor: ns-resize; }
 #sch .dots { fill: var(--border); }
 #sch .blk { cursor: move; }
-#sch .blk-body { fill: var(--surface-2); stroke: var(--text-secondary); stroke-width: 1.5; }
-#sch .blk.sel .blk-body { stroke: var(--accent); stroke-width: 2.5; }
-#sch .sym, #sch .lead { fill: none; stroke: var(--text-primary); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+/* a block wears its family's colour: the outline, and a tint of it inside. The symbol stays in ink */
+#sch .blk-body, #palette .blk-body { fill: color-mix(in srgb, var(--fam, var(--fam-passive)) 16%, var(--surface-2));
+  stroke: var(--fam, var(--fam-passive)); stroke-width: 2; }
+#sch .blk.sel .blk-body { stroke-width: 3; }
+#sch .selring { fill: var(--select); stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 4 3; }
+#sch .sym, #sch .lead, #palette .sym { fill: none; stroke: var(--text-primary); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 #sch .lead { stroke: var(--text-secondary); }
-#sch .symt { fill: var(--text-primary); font: 11px system-ui, sans-serif; text-anchor: middle; }
+#sch .symt, #palette .symt { fill: var(--text-primary); font: 11px system-ui, sans-serif; text-anchor: middle; }
 #sch .bname { fill: var(--text-primary); font: 600 12px system-ui, sans-serif; text-anchor: middle; }
 #sch .bsum { fill: var(--text-muted); font: 11px system-ui, sans-serif; text-anchor: middle; font-variant-numeric: tabular-nums; }
 #sch .plab { fill: var(--text-muted); font: 10px system-ui, sans-serif; }
@@ -237,14 +257,17 @@ summary { transition: background 0.4s; }
   <div id="plots">
     <div class="panel" id="schp">
       <div class="schbar">
-        <select id="schadd" title="Add a block at the centre of the view"><option value="">+ Add block</option></select>
+        <button id="schpal" class="on" title="Show or hide the block palette: click a block to add it, or drag it onto the schematic">Blocks</button>
         <button id="schdel" title="Delete the selected block or wire (Del)" disabled>Delete</button>
         <button id="schundo" title="Undo the last netlist change (Ctrl+Z)" disabled>Undo</button>
         <button id="schflip" title="Flip the selected block to run right to left, or back (H): for a loop's feedback path" disabled>Flip</button>
         <button id="schfit" title="Fit the schematic to the panel (F)">Fit</button>
         <span class="hint2">○ input · ▷ output · drag port to port to wire · click a port to probe it · double-click a block to rename</span>
       </div>
-      <svg id="sch" tabindex="0" aria-label="schematic"></svg>
+      <div id="schbody">
+        <div id="palette" aria-label="block palette"></div>
+        <svg id="sch" tabindex="0" aria-label="schematic"></svg>
+      </div>
       <div id="schresize" title="drag to resize"></div>
     </div>
     <div class="panel" id="fftp"><canvas id="fft"></canvas><span class="hint">drag to zoom · wheel to zoom · double-click to reset</span></div>
@@ -1392,8 +1415,10 @@ function drawSch() {
     if (!P) continue;
     const sym = flipped(symbol(b), b.flip), pl = portLayout(b);
     const sel = S.sel && S.sel.kind === "block" && S.sel.name === b.name;
-    out.push(`<g class="blk${sel ? " sel" : ""}" data-block="${esc(b.name)}" transform="translate(${P.x} ${P.y})">`);
-    out.push(`<rect x="-2" y="-2" width="${BW + 4}" height="${BH + 4}" fill="transparent"/>`);
+    out.push(`<g class="blk${sel ? " sel" : ""}" data-block="${esc(b.name)}" transform="translate(${P.x} ${P.y})" style="--fam: var(--fam-${esc(b.family || "passive")})">`);
+    // selection is a ring round the block, so it reads the same on every family's colour
+    out.push(sel ? `<rect class="selring" x="-5" y="-4" width="${BW + 10}" height="${BH + 8}" rx="6"/>`
+                 : `<rect x="-2" y="-2" width="${BW + 4}" height="${BH + 4}" fill="transparent"/>`);
     const leads = [];
     for (const [p, l] of Object.entries(pl)) {
       if (l.dx < 0) leads.push(`M${l.x} ${l.y} H${sym.inset.l}`);
@@ -1434,10 +1459,39 @@ function drawSch() {
   $("schundo").disabled = !S.undo.length;
 }
 
-function fillAddMenu() {
-  const sel = $("schadd");
-  while (sel.options.length > 1) sel.remove(1);
-  for (const t of S.model.schematic.addable) sel.add(new Option(t.replace("_", " "), t));
+function fillPalette() {
+  // every block that can be added, by family; click adds one at the centre of the view, dragging places it
+  const pal = $("palette");
+  pal.textContent = "";
+  for (const fam of S.model.schematic.palette || []) {
+    const h = document.createElement("h3");
+    h.textContent = fam.label;
+    h.style.setProperty("--fam", `var(--fam-${fam.key})`);
+    const tiles = document.createElement("div");
+    tiles.className = "tiles";
+    tiles.style.setProperty("--fam", `var(--fam-${fam.key})`);
+    for (const type of fam.types) {
+      const t = document.createElement("button");
+      t.className = "tile";
+      t.draggable = true;
+      t.title = `Add a ${type.replace(/_/g, " ")}: click, or drag onto the schematic`;
+      t.innerHTML = `<svg viewBox="0 0 ${BW} ${BH}" aria-hidden="true">${symbol({ type, name: "" }).svg}</svg><span></span>`;
+      t.lastChild.textContent = type.replace(/_/g, " ");
+      t.addEventListener("click", () => addBlock(type));
+      t.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", "hetsim-block:" + type); e.dataTransfer.effectAllowed = "copy"; });
+      tiles.appendChild(t);
+    }
+    pal.append(h, tiles);
+  }
+}
+
+function addBlock(type, at) {
+  // at the given schematic position (its centre), or the centre of the view, moved clear of what is there
+  const svg = $("sch");
+  let x = snap((at ? at.x : (svg.clientWidth / 2 - S.sv.tx) / S.sv.k) - BW / 2);
+  let y = snap((at ? at.y : (svg.clientHeight / 2 - S.sv.ty) / S.sv.k) - BH / 2);
+  while (Object.values(S.pos).some((p) => Math.abs(p.x - x) < 60 && Math.abs(p.y - y) < 60)) { x += GRID * 2; y += GRID * 2; }
+  schOp({ op: "add", type, x, y });
 }
 
 function pushUndo(before, after) {
@@ -1613,15 +1667,22 @@ function hookSch() {
     else if (e.key === "f" || e.key === "F") fitSch();
     else if (e.key === "h" || e.key === "H") flipSelected();
   });
-  $("schadd").addEventListener("change", () => {
-    const type = $("schadd").value;
-    $("schadd").value = "";
-    if (!type) return;
-    const w = svg.clientWidth, h = svg.clientHeight;
-    let x = snap((w / 2 - S.sv.tx) / S.sv.k - BW / 2), y = snap((h / 2 - S.sv.ty) / S.sv.k - BH / 2);
-    while (Object.values(S.pos).some((p) => Math.abs(p.x - x) < 60 && Math.abs(p.y - y) < 60)) { x += GRID * 2; y += GRID * 2; }
-    schOp({ op: "add", type, x, y });
+  // a block dragged from the palette lands where it is dropped
+  svg.addEventListener("dragover", (e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+  svg.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const m = /^hetsim-block:(\w+)$/.exec(e.dataTransfer.getData("text/plain") || "");
+    if (m) addBlock(m[1], at(e));
   });
+  $("schpal").addEventListener("click", () => {
+    const on = $("schp").classList.toggle("nopal") === false;
+    $("schpal").classList.toggle("on", on);
+    try { localStorage.setItem("hetsim.pal", on ? "1" : "0"); } catch (e) { /* storage unavailable */ }
+    requestAnimationFrame(drawSch);
+  });
+  try {
+    if (localStorage.getItem("hetsim.pal") === "0") { $("schp").classList.add("nopal"); $("schpal").classList.remove("on"); }
+  } catch (e) { /* storage unavailable */ }
   $("schdel").addEventListener("click", deleteSelected);
   $("schundo").addEventListener("click", undo);
   $("schfit").addEventListener("click", fitSch);
@@ -1916,7 +1977,7 @@ function loadModel(m, opt = {}) {
   buildPanel();
   refreshEditor();
   renderGutter();
-  fillAddMenu();
+  fillPalette();
   drawSch();
   simulate();
 }

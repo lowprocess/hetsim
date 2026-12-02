@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
 from ..viewer.model import FileChangedError, NetlistTextError, ViewerModel, dump_text
 from . import theme
 from .editor import NetlistEditor
+from .palette import BlockPalette
 from .params import ParamPanel, carry_values, parse_f
 from .plot import SpectrumPlot, ViewState, WaveformPlot, XYView, fmt_f
 from .schematic import SchematicView
@@ -226,9 +227,9 @@ class MainWindow(QMainWindow):
         sv.setContentsMargins(0, 0, 0, 0)
         sbar = QHBoxLayout()
         sbar.setContentsMargins(6, 4, 6, 0)
-        self.add = QComboBox()
-        self.add.addItem("+ Add block")
-        self.add.activated.connect(self._add_block)
+        self.pal_btn = QPushButton("Blocks")
+        self.pal_btn.setCheckable(True)
+        self.pal_btn.setToolTip("Show or hide the block palette: click a block to add it, or drag it onto the schematic")
         self.dele = QPushButton("Delete")
         self.dele.setToolTip("Delete the selected block or wire (Del)")
         self.undo_btn = QPushButton("Undo")
@@ -240,13 +241,23 @@ class MainWindow(QMainWindow):
         hint = QLabel("○ input · ▷ output · drag port to port to wire · click a port to probe it · "
                       "double-click a block to rename")
         hint.setStyleSheet("color: gray; font-size: 11px")
-        for w in (self.add, self.dele, self.undo_btn, self.flip_btn, fit):
+        for w in (self.pal_btn, self.dele, self.undo_btn, self.flip_btn, fit):
             sbar.addWidget(w)
         sbar.addStretch(1)
         sbar.addWidget(hint)
         sv.addLayout(sbar)
         self.sch = SchematicView()
-        sv.addWidget(self.sch, 1)
+        self.palette = BlockPalette()
+        self.palette.chosen.connect(self.sch.add_block_at_centre)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.palette)
+        body.addWidget(self.sch, 1)
+        sv.addLayout(body, 1)
+        self.pal_btn.toggled.connect(self._show_palette)
+        self.pal_btn.setChecked(self.settings.value("palette", True, type=bool))
+        self.palette.setVisible(self.pal_btn.isChecked())
         self.sch.op.connect(self.sch_op)
         self.sch.probeClicked.connect(self.set_probe)
         self.sch.blockClicked.connect(self.panel.show_block)
@@ -377,11 +388,7 @@ class MainWindow(QMainWindow):
         self.panel.build(info["groups"], shown)
         self.editor.load(info["text"], info["file"], info["can_save"])
         self._refresh_pull()
-        with QSignalBlocker(self.add):
-            self.add.clear()
-            self.add.addItem("+ Add block")
-            for t in info["schematic"]["addable"]:
-                self.add.addItem(t.replace("_", " "), t)
+        self.palette.load(info["schematic"]["palette"])
         self.sch.load(info["schematic"], info["groups"], self.probe, self.vs.incident, fit=first)
         self.sch.select_block(self.panel.current)
         if first:
@@ -904,12 +911,9 @@ class MainWindow(QMainWindow):
         Path(path).write_text(dump_text(d, "json" if path.lower().endswith(".json") else "yaml"))
         self.statusBar().showMessage(f"exported to {path}", 5000)
 
-    def _add_block(self, i):
-        kind = self.add.itemData(i)
-        with QSignalBlocker(self.add):
-            self.add.setCurrentIndex(0)
-        if kind:
-            self.sch.add_block_at_centre(kind)
+    def _show_palette(self, on: bool):
+        self.palette.setVisible(on)
+        self.settings.setValue("palette", on)
 
     def closeEvent(self, e):
         if self.model is not None and self.editor.modified() and QMessageBox.question(

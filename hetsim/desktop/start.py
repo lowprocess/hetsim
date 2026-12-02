@@ -35,7 +35,7 @@ class StartPage(QWidget):
         v.addSpacing(18)
         row = QHBoxLayout()
         new = QPushButton("New circuit")
-        new.setToolTip("Start from one source wired to a load, and build with + Add block (Ctrl+N)")
+        new.setToolTip("Start from one source wired to a load, and build from the block palette (Ctrl+N)")
         opn = QPushButton("Open netlist…")
         opn.setToolTip("Open a YAML or JSON netlist (Ctrl+O)")
         opn.setDefault(True)

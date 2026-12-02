@@ -109,3 +109,7 @@ loops are exact and the result gives the gain from every point in the circuit to
 6. For the coherent solver, implement `linear_c` for its same-frequency paths and `generate` for
    what it creates. Set `td_linear` if `linear_c` is all it does. `conversions_c` lets phased match see
    through a frequency change.
+7. For the viewers, give it starting parameters in `ADD_DEFAULTS` and a family in `FAMILIES`
+   (`viewer/model.py`): the family sets its colour on the schematic and its place in the palette. A
+   symbol goes in `symbol()` in both `viewer/static/index.html` and `desktop/schematic.py`; without
+   one the block is a box with its type's name.

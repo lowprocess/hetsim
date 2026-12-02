@@ -20,6 +20,7 @@ from .plot import fmt_f
 from .tracks import BH, BW, COL_PITCH, auto_layout, port_layout, route, route_bus
 
 GRID = 20
+BLOCK_MIME = "application/x-hetsim-block"   # what the palette's tiles carry when dragged here
 LABEL_W = 146   # width of the name and detail lines under a block (the layout's column pitch is 150)
 FIT_MIN = 0.85  # Fit doesn't zoom out further: the details stay readable
 
@@ -128,6 +129,30 @@ def symbol(kind: str, response=None):
     else:
         text = kind
     return body, glyph, text, boxed
+
+
+def draw_symbol(qp: QPainter, kind: str, hint=None, family: str | None = None, flip: bool = False,
+                sel: bool = False, font: QFont | None = None) -> dict:
+    """Paint a block's symbol at the origin, in its family's colour: the outline, and a tint of it inside,
+    with the drawing in ink. Returns the insets, for the port leads. Also used by the palette's tiles."""
+    body, glyph, text, inset = symbol(kind, hint)
+    if flip:      # runs right to left: the drawing mirrored, the lettering not
+        mirror = QTransform(-1, 0, 0, 1, BW, 0)
+        body, glyph = mirror.map(body), mirror.map(glyph)
+        inset = {**inset, "l": inset["r"], "r": inset["l"]}
+    colour = theme.family(family)
+    qp.setPen(QPen(colour, 3 if sel else 2))
+    qp.setBrush(theme.tint(colour))
+    qp.drawPath(body)
+    qp.setBrush(Qt.BrushStyle.NoBrush)
+    qp.setPen(QPen(theme.c("text-primary"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                   Qt.PenJoinStyle.RoundJoin))
+    qp.drawPath(glyph)
+    if text:
+        if font is not None:
+            qp.setFont(font)
+        qp.drawText(QRectF(0, 0, BW, BH), Qt.AlignmentFlag.AlignCenter, text)
+    return inset
 
 
 def _param_of(groups, name, path):
@@ -332,7 +357,7 @@ class BlockItem(QGraphicsItem):
         self.font_s.setPixelSize(11)
 
     def boundingRect(self):
-        return QRectF(-LABEL_W / 2 + BW / 2, -14, LABEL_W, BH + 18 + 13 * 3 + 20)
+        return QRectF(-LABEL_W / 2 + BW / 2, -14, LABEL_W, BH + 18 + 13 * 3 + 20)   # the selection ring is inside this
 
     def shape(self):
         p = QPainterPath()
@@ -342,13 +367,14 @@ class BlockItem(QGraphicsItem):
     def paint(self, qp: QPainter, opt, widget=None):
         # the one parameter a symbol shows: a filter's response, a detector's type, a divide or multiply ratio
         key = {"phase_detector": "mode", "divider": "n", "multiplier": "n"}.get(self.b["type"], "response")
-        body, glyph, text, inset = symbol(self.b["type"], _param_of(self.view.groups, self.name, key))
-        if self.flip:      # runs right to left: the drawing mirrored, the lettering not
-            mirror = QTransform(-1, 0, 0, 1, BW, 0)
-            body, glyph = mirror.map(body), mirror.map(glyph)
+        _, _, _, inset = symbol(self.b["type"], None)
+        if self.flip:
             inset = {**inset, "l": inset["r"], "r": inset["l"]}
         sel = self.isSelected()
-        line = theme.c("accent") if sel else theme.c("text-secondary")
+        if sel:        # selection is a ring round the block, so it reads the same on every family's colour
+            qp.setPen(QPen(theme.c("accent"), 1.5, Qt.PenStyle.DashLine))
+            qp.setBrush(theme.c("select"))
+            qp.drawRoundedRect(QRectF(-5, -4, BW + 10, BH + 8), 6, 6)
         lead = QPainterPath()
         for x, y, dx, dy in self.layout.values():
             lead.moveTo(x, y)
@@ -360,18 +386,11 @@ class BlockItem(QGraphicsItem):
                 lead.lineTo(x, inset["t"])
             else:
                 lead.lineTo(x, inset["b"])
+        qp.setBrush(Qt.BrushStyle.NoBrush)
         qp.setPen(QPen(theme.c("text-secondary"), 1.5))
         qp.drawPath(lead)
-        qp.setPen(QPen(line, 2.5 if sel else 1.5))
-        qp.setBrush(theme.c("surface-2"))
-        qp.drawPath(body)
-        qp.setBrush(Qt.BrushStyle.NoBrush)
-        qp.setPen(QPen(theme.c("text-primary"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                       Qt.PenJoinStyle.RoundJoin))
-        qp.drawPath(glyph)
-        if text:
-            qp.setFont(self.font_s)
-            qp.drawText(QRectF(0, 0, BW, BH), Qt.AlignmentFlag.AlignCenter, text)
+        draw_symbol(qp, self.b["type"], _param_of(self.view.groups, self.name, key), self.b.get("family"), self.flip,
+                    sel, self.font_s)
         qp.setFont(self.font_b)
         qp.setPen(theme.c("text-primary"))
         x0 = BW / 2 - LABEL_W / 2
@@ -464,6 +483,7 @@ class SchematicView(QGraphicsView):
         self.setScene(self.scene_)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setAcceptDrops(True)           # blocks dragged from the palette
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -633,6 +653,34 @@ class SchematicView(QGraphicsView):
         if tgt is not None:
             self.op.emit({"op": "connect", "a": src.ref, "b": tgt.ref})
 
+    def _free_spot(self, x: float, y: float) -> tuple[float, float]:
+        while any(abs(px - x) < 60 and abs(py - y) < 60 for px, py in self.pos.values()):
+            x, y = x + 2 * GRID, y + 2 * GRID
+        return x, y
+
+    # a block dragged from the palette lands where it is dropped
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(BLOCK_MIME):
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasFormat(BLOCK_MIME):
+            e.acceptProposedAction()
+        else:
+            super().dragMoveEvent(e)
+
+    def dropEvent(self, e):
+        if not e.mimeData().hasFormat(BLOCK_MIME):
+            return super().dropEvent(e)
+        e.acceptProposedAction()
+        self.add_block_at(bytes(e.mimeData().data(BLOCK_MIME)).decode(), self.mapToScene(e.position().toPoint()))
+
+    def add_block_at(self, kind: str, centre: QPointF):
+        x, y = self._free_spot(_snap(centre.x() - BW / 2), _snap(centre.y() - BH / 2))
+        self.op.emit({"op": "add", "type": kind, "x": x, "y": y})
+
     def flip_selected(self):
         """Turn the selected block to run right to left, or back."""
         for it in self.scene_.selectedItems():
@@ -650,11 +698,7 @@ class SchematicView(QGraphicsView):
                 return
 
     def add_block_at_centre(self, kind: str):
-        c = self.mapToScene(self.viewport().rect().center())
-        x, y = _snap(c.x() - BW / 2), _snap(c.y() - BH / 2)
-        while any(abs(px - x) < 60 and abs(py - y) < 60 for px, py in self.pos.values()):
-            x, y = x + 2 * GRID, y + 2 * GRID
-        self.op.emit({"op": "add", "type": kind, "x": x, "y": y})
+        self.add_block_at(kind, self.mapToScene(self.viewport().rect().center()))
 
     # ------------------------------------------------------------ view
     def wheelEvent(self, e):

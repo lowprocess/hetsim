@@ -497,3 +497,31 @@ def test_analysis_over_http():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_block_families_and_palette(model):
+    """Every block type has a family (its colour on the schematic), and the palette offers each addable one once."""
+    from hetsim.blocks import REGISTRY
+    from hetsim.viewer.model import ADD_DEFAULTS, FAMILIES, FAMILY_OF, palette
+    assert set(REGISTRY) <= set(FAMILY_OF)
+    assert [key for key, _, _ in FAMILIES] == ["oscillator", "mixer", "filter", "amplifier", "loop", "instrument",
+                                                "frequency", "passive"]          # the colours' fixed order
+    offered = [t for fam in palette() for t in fam["types"]]
+    assert sorted(offered) == sorted(ADD_DEFAULTS) and len(set(offered)) == len(offered)
+    sc = model.info()["schematic"]
+    assert sc["palette"] == palette()
+    fam = {b["name"]: b["family"] for b in sc["blocks"]}
+    assert (fam["ant"], fam["pre"], fam["lna"], fam["mix"]) == ("oscillator", "filter", "amplifier", "mixer")
+
+
+def test_page_and_desktop_share_the_family_colours():
+    """The browser page's CSS and the desktop theme carry the same colour for each family, light and dark."""
+    import re
+    theme = (Path(__file__).parent.parent / "hetsim" / "desktop" / "theme.py").read_text()
+    page = (Path(__file__).parent.parent / "hetsim" / "viewer" / "static" / "index.html").read_text()
+    css = re.findall(r"--fam-(\w+): (#[0-9a-f]{6})", page)
+    py = re.findall(r'"fam-(\w+)": "(#[0-9a-f]{6})"', theme)
+    assert len(css) == 16 and css == py            # eight families, light then dark, in the same order
+    assert len({c for _, c in css[:8]}) == 8 and len({c for _, c in css[8:]}) == 8
+    for key in ("oscillator", "mixer", "filter", "amplifier", "loop", "instrument", "frequency", "passive"):
+        assert f"--fam-{key}" in page

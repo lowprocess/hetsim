@@ -46,7 +46,7 @@ UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "",
 
 # what File > New starts from: the smallest circuit the model accepts, to build on
 NEW_CIRCUIT = """\
-# New circuit: add blocks with "+ Add block" and wire them port to port.
+# New circuit: add blocks from the palette and wire them port to port.
 name: new circuit
 blocks:
   src1: {type: source, tones: [{name: SRC1, freq: 10MHz, power: -30}]}
@@ -142,6 +142,29 @@ def _block_line(text: str, name: str) -> int | None:
 
 
 OUTPUT_PORTS = {"out", "if", "a", "b", "sweep"}   # the ports a block drives; the rest take a signal in
+
+# Block families: the schematic gives each its own colour, and the palette groups the blocks by them.
+# The order is the order of the colours (a colour-blind-safe sequence), so add to the end of a family, not a new one in between
+FAMILIES = [
+    ("oscillator", "Oscillators", ("source", "vco")),
+    ("mixer", "Mixers", ("mixer", "iq_mixer")),
+    ("filter", "Filters", ("filter", "ideal_filter", "sparam")),
+    ("amplifier", "Amplifiers", ("amplifier",)),
+    ("loop", "Loop", ("phase_detector", "loop_filter")),
+    ("instrument", "Converters and instruments", ("adc", "detector", "xyplot")),
+    ("frequency", "Frequency", ("divider", "multiplier", "comb")),
+    ("passive", "Passive", ("attenuator", "splitter", "line", "load")),
+]
+FAMILY_OF = {t: key for key, _, types in FAMILIES for t in types}
+
+
+def palette() -> list[dict]:
+    """The blocks that can be added, by family: [{key, label, types}]."""
+    out = [{"key": key, "label": label, "types": [t for t in types if t in ADD_DEFAULTS]} for key, label, types in FAMILIES]
+    rest = [t for t in ADD_DEFAULTS if t not in FAMILY_OF]
+    if rest:
+        out[-1]["types"] += rest
+    return [f for f in out if f["types"]]
 
 # schematic editor: parameters a newly added block starts with, and its name prefix
 ADD_DEFAULTS = {
@@ -655,13 +678,15 @@ class ViewerModel:
                 break
         schematic = {
             # outputs are drawn differently from inputs; a flipped block is drawn right to left
-            "blocks": [{"name": n, "type": b.kind, "ports": list(b.ports), "controls": list(b.controls),
+            "blocks": [{"name": n, "type": b.kind, "family": FAMILY_OF.get(b.kind, "passive"),
+                        "ports": list(b.ports), "controls": list(b.controls),
                         "outputs": [p for p in b.ports if p in OUTPUT_PORTS],
                         "flip": bool(((self.base.get("layout") or {}).get(n) or {}).get("flip"))}
                        for n, b in c.blocks.items()],
             "wires": [list(w) for w in c.wire_list()],
             "layout": self.base.get("layout") or {},
             "addable": list(ADD_DEFAULTS),
+            "palette": palette(),
         }
         return {"name": self.base.get("name", ""), "groups": describe(self.base), "ports": ports,
                 "probe": probe or ports[0], "resolution": self.default_resolution,

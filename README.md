@@ -578,6 +578,30 @@ readable. A feedback divider then sits under its loop with the signal running ba
 The netlist keeps it as `flip: true` in the block's `layout` entry, and flipping is undone like any
 edit. It changes the drawing only.
 
+**Block palette.** The **Blocks** button shows a palette beside the schematic, with every block type
+drawn with its symbol and grouped by family. Click one to add it at the centre of the view, or drag
+it onto the schematic to place it. It replaces the old add-block menu, and its open or closed state
+is remembered.
+
+**Family colours.** Each family has its own colour, on the palette and on the schematic, where a
+block wears it as its outline and as a tint inside:
+
+| Family | Blocks | Colour |
+|---|---|---|
+| Oscillators | `source`, `vco` | blue |
+| Mixers | `mixer`, `iq_mixer` | orange |
+| Filters | `filter`, `ideal_filter`, `sparam` | aqua |
+| Amplifiers | `amplifier` | yellow |
+| Loop | `phase_detector`, `loop_filter` | magenta |
+| Converters and instruments | `adc`, `detector`, `xyplot` | green |
+| Frequency | `divider`, `multiplier`, `comb` | violet |
+| Passive | `attenuator`, `splitter`, `line`, `load` | grey |
+
+The seven hues are a colour-blind-safe sequence, each with a light and a dark step. Colour is never
+the only cue: the symbols differ and every block is named. Symbols and lettering stay in the text
+colour. A selected block is marked by a dashed ring round it, not by its outline, so selection
+reads the same on every colour.
+
 **Inputs and outputs.** A port that takes a signal in is a ring, and one that drives a signal out is
 an arrowhead pointing the way the signal leaves. Both fill in when wired. Hovering names the port
 and its role.
@@ -673,7 +697,7 @@ python -m hetsim app                                  # or hetsim-app: opens on 
 Opened without a netlist, the app shows a start page with **New circuit**, **Open
 netlist…**, recent files and (in a source checkout) the examples. You can also drop a
 netlist file on the window. A new circuit starts as one source wired to a load; build
-it with **+ Add block** and give it a file with **Save As**. The File menu has New
+it from the block palette and give it a file with **Save As**. The File menu has New
 (Ctrl+N), Open (Ctrl+O), Open Recent, Save (Ctrl+S, which applies text waiting in the
 netlist editor first), Save As (Ctrl+Shift+S), Export netlist (with the current slider
 values), and Close (back to the start page). Saving as `.json` writes JSON.
@@ -699,7 +723,7 @@ every band-sweep track and X/Y trace. Drag the step slider to scrub. Set the spe
 frames per second and choose whether it loops; ■ returns to the tones' own frequencies.
 Frames reuse the last sweep rather than recomputing it.
 
-**Detector and X/Y plot** (new block types, available from **+ Add block**):
+**Detector and X/Y plot** (block types in the palette, under Converters and instruments):
 - `detector` terminates whatever arrives at `in` and reads its power, over an optional
   `fmin`–`fmax` band. `detect: peak` gives the strongest single product (a peak
   detector); `total` gives the power sum (a power meter). `scale: log` (the default)
@@ -817,8 +841,9 @@ amplifier's OP1dB, have a checkbox that switches them in or out.
   - Drag from one port to another to connect them. Each port takes one wire, so the
     new wire replaces any old one.
   - Click a port to probe it. Click a block to open its parameters.
-  - Use **+ Add block** to add a block. Select a block or wire and press Del to
-    delete it. Double-click a block to rename it.
+  - Click a block in the palette to add it at the centre of the view, or drag it to where
+    it should go. Select a block or wire and press Del to delete it. Double-click a block
+    to rename it.
   - **Undo** (Ctrl+Z) steps back through netlist changes, including those applied
     from the text editor.
 
@@ -911,7 +936,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 ## Tests
 
-`pytest tests` runs 471 checks. They compare against hand-calculated values:
+`pytest tests` runs 474 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add
