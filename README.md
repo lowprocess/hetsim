@@ -544,6 +544,41 @@ reference. A VCO mixed with a 1 GHz oscillator, with the difference divided by 5
   VCO's range is taken, or the nearest to `f0` with a warning if more than one is. When the VCO sits
   below the offset oscillator, the summary says that the detector's sense is reversed.
 
+**Divider or mixer in the feedback path.** `examples/pll_divider_vs_mixer.py` builds 1.05 GHz both ways,
+from the same 10 MHz reference, detector, VCO and 200 kHz loop: divided by 105
+(`pll_divider_loop.yaml`), and mixed with a clean 1 GHz oscillator with the 50 MHz difference divided
+by 5 (`pll_offset_loop.yaml`).
+
+| | Divider loop | Offset (mixer) loop |
+|---|---|---|
+| Feedback | `LO/105` | `LO/5 - OFS/5` |
+| Reference and detector noise at the output | × 105, +40.4 dB | × 5, +14.0 dB |
+| Phase noise at 1 kHz / 10 kHz / 100 kHz | −104.2 / −111.5 / −110.0 dBc/Hz | −114.9 / −129.7 / −117.1 dBc/Hz |
+| rms phase, 100 Hz to 10 MHz | 0.151° (401 fs) | 0.074° (196 fs) |
+| Reference spur at 10 MHz | −121.2 dBc | −147.7 dBc |
+| Loop filter gain for the same bandwidth | 1 | 1/21, −26.4 dB |
+| Other spurs | none | the offset oscillator, at −100 dBc with a 40 dB buffer and −60 dBc without |
+| Lock points | one | two, 950 MHz and 1.05 GHz; the VCO's range chooses |
+| Locking from 20 MHz away | 190 kHz at the detector: no cycle slips, 12 µs | 4 MHz at the detector: 20 cycle slips, 64 µs |
+
+What the mixer buys is the low N: the loop multiplies the reference's and the detector's noise by 5
+instead of 105, and needs 26 dB less filter gain, which takes the reference spur down by the same.
+What it costs:
+
+- **A second oscillator, whose noise goes to the output as it is.** The offset loop is 18 dB quieter
+  at 10 kHz here because its 1 GHz oscillator is that good. With one 20 dB noisier the loop's rms
+  phase error is 0.33°, twice the divider loop's.
+- **A new spur.** The offset oscillator leaks back through the mixer and the splitter to the output.
+- **More than one lock point**, and a detector whose sense reverses on the other side.
+- **Harder acquisition.** The same frequency error is 21 times larger at the detector, so the loop
+  slips cycles where the divider loop pulls straight in. A real one also loses the signal once the
+  difference leaves the IF filter, which the transient doesn't model; such loops are usually steered
+  close first.
+- **A filter that isn't interchangeable.** The divider loop's order-2 filter, as components, gives
+  the offset loop 1.47 MHz of bandwidth and 18° of margin.
+
+![Left: phase noise of both loops, the offset loop up to 18 dB lower between 1 kHz and 100 kHz. Middle: the offset loop's noise by contribution, set by the offset oscillator below 5 kHz and by the VCO above. Right: frequency against time while locking from 20 MHz away, the divider loop settling in 12 microseconds and the offset loop slewing through 20 cycle slips for 64.](examples/pll_divider_vs_mixer.png)
+
 **Without a loop.** A `vco` with nothing behind `tune` is an oscillator at `f0`. A `multiplier` or a
 `comb` with a bandpass makes a fixed LO from a clean reference (`examples/comb_multiplier_lo.yaml`),
 and a `divider` makes a prescaled or half-rate LO. These three take the strongest input tone as
@@ -931,6 +966,7 @@ Each netlist's header lists the commands to run on it.
 | `td_vs_tone.py` | A two-tone LNA test into compression in both solvers, and the VHF IF spectrum from each |
 | `vhf_noise_match.yaml` | Noise figure, `vswr` per port and against frequency, port match, and tolerances with yield |
 | `pll_synthesiser.yaml`, `pll_example.py` | The VHF receiver with its LO from a PLL synthesiser, tuned by the divide ratio; loop filter order and bandwidth against spurs, lock time and phase noise; modulator order and the charge pump against fractional spurs |
+| `pll_divider_loop.yaml`, `pll_offset_loop.yaml`, `pll_divider_vs_mixer.py` | The same 1.05 GHz with a divider and with a mixer in the feedback path, compared: noise, spurs, lock points, acquisition |
 | `pll_fractional_n.yaml` | A 2.4 GHz fractional-N synthesiser with a MASH 1-1-1 modulator and a mismatched charge pump: fractional spurs, in all three solvers |
 | `comb_multiplier_lo.yaml` | A fixed 2 GHz LO from a 100 MHz reference: comb generator, bandpass and doubler, with the reference's noise 26 dB up |
 | `rx_superhet.yaml`, `rx_direct_conversion.yaml` | Two architectures compared in one budget table: `iq_mixer`, `adc` and anti-alias filters |
@@ -954,7 +990,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 ## Tests
 
-`pytest tests` runs 475 checks. They compare against hand-calculated values:
+`pytest tests` runs 479 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add

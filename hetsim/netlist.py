@@ -37,6 +37,9 @@ from .circuit import Circuit, Settings
 def from_dict(d: dict, base_dir: Path | None = None) -> tuple[Circuit, Settings]:
     c = Circuit(d.get("name", ""))
     for name, spec in d.get("blocks", {}).items():
+        if not isinstance(name, str):
+            raise ValueError(f"block name {name!r} isn't text: YAML reads a bare on, off, yes or no as true or false, "
+                             "and a bare number as a number. Put the name in quotes, or choose another")
         spec = dict(spec)
         kind = spec.pop("type")
         limits = spec.pop("limits", None)

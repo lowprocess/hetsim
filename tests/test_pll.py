@@ -892,3 +892,39 @@ def test_flip_and_port_roles_for_the_viewers(tmp_path):
         m.edit({"op": "flip", "block": "nothing"})
     # flipping is drawing only: the circuit is the same
     assert m.simulate({"probe": "split.a", "solver": "tone"})["notes"][0].startswith("vco: locked at 110.7 MHz")
+
+
+def test_divider_loop_against_offset_loop():
+    """The two example loops reach 1.05 GHz from the same reference, detector, VCO and bandwidth; the one with a
+    mixer in its feedback path sees N = 5 where the other sees 105."""
+    div, _ = load(EXAMPLES / "pll_divider_loop.yaml")
+    off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    rd, ro = div.simulate(), off.simulate()
+    pd, po = rd.plls["vco"], ro.plls["vco"]
+    assert not rd.warnings and not ro.warnings
+    assert pd.freq == pytest.approx(1.05e9) and po.freq == pytest.approx(1.05e9)
+    assert (pd.n, po.n) == pytest.approx((105, 5)) and po.feedback_text == "LO/5 - OFS/5"
+    assert pd.bandwidth == pytest.approx(200e3, rel=1e-6) and po.bandwidth == pytest.approx(200e3, rel=1e-6)
+    ratio = 20 * math.log10(105 / 5)                                      # 26.4 dB
+    for part in ("reference", "detector"):                                # multiplied by N, in each loop
+        assert pd.phase_noise(1e4, part) - po.phase_noise(1e4, part) == pytest.approx(ratio, abs=0.01)
+    assert po.phase_noise(1e4, "offset") == pytest.approx(-138, abs=0.2)  # the offset oscillator's own, as it is
+    assert pd.phase_noise(1e4) - po.phase_noise(1e4) > 15                 # so the loop is that much cleaner inside
+    assert pd.phase_noise(1e7) == pytest.approx(po.phase_noise(1e7), abs=0.1)     # and no different far outside
+    # the same bandwidth from 21 times the loop gain: 21 times less filter gain, and reference spur
+    assert pd.zpk[2] / po.zpk[2] == pytest.approx(21) and pd.spurs()[0][1] - po.spurs()[0][1] == pytest.approx(ratio, abs=0.01)
+    # the offset oscillator leaks out: mixer isolation 35 dB, buffer 40 dB, splitter 25 dB below its 7 dBm
+    out = ro["split.a"]
+    assert out.power("OFS") == pytest.approx(7 - 35 - 40 - 25, abs=0.05)
+    assert out.power("OFS") - out.power("LO") == pytest.approx(-100, abs=0.1) and "OFS" not in rd["split.a"]
+    # a hop of 20 MHz is 190 kHz at one detector and 4 MHz at the other
+    td, to = pd.transient(start="1.03GHz", duration=150e-6), po.transient(start="1.03GHz", duration=150e-6)
+    assert td.cycle_slips == 0 and to.cycle_slips > 10 and td.locked and to.locked and to.lock_time() > 3 * td.lock_time()
+
+
+def test_names_yaml_reads_as_booleans_are_explained():
+    """`off:` as a block and `name: OFF` as a tone come out of YAML as False; say so rather than fail obscurely."""
+    with pytest.raises(ValueError, match="block name False isn't text: YAML reads a bare on, off"):
+        from_dict({"blocks": {False: {"type": "load"}}})
+    with pytest.raises(ValueError, match="its name False isn't text"):
+        from_dict({"blocks": {"s": {"type": "source", "tones": [{"name": False, "freq": 1e6}]}}})

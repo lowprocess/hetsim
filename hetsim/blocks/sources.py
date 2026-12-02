@@ -44,6 +44,9 @@ class ToneSpec:
 
     @classmethod
     def from_dict(cls, t: dict) -> "ToneSpec":
+        if t.get("name") is not None and not isinstance(t["name"], str):
+            raise ValueError(f"its name {t['name']!r} isn't text: YAML reads a bare on, off, yes or no as true or false, "
+                             "and a bare number as a number. Put the name in quotes, or choose another")
         band = parse_band(t.get("band"))
         mode = t.get("mode") or ("tune" if band else "cw")
         if mode not in MODES:

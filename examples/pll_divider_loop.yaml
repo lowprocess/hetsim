@@ -1,0 +1,41 @@
+# A 1.05 GHz synthesiser the usual way: the VCO divided by 105 and compared with a 10 MHz reference.
+# Its twin, pll_offset_loop.yaml, reaches the same frequency with a mixer in the feedback path instead;
+# examples/pll_divider_vs_mixer.py puts the two side by side.
+#   python -m hetsim pll examples/pll_divider_loop.yaml --noise
+#   python -m hetsim run examples/pll_divider_loop.yaml -p split.a --min-dbm -150 --ref LO
+name: divider loop, 1.05 GHz
+blocks:
+  ref:
+    type: source
+    tones:
+      - {name: REF, freq: 10MHz, power: 0, phase_noise: [[100Hz, -125], [1kHz, -145], [10kHz, -155], [100kHz, -160], [10MHz, -160]]}
+  pfd:   {type: phase_detector, mode: pfd, icp_ma: 1, leakage_na: 5, noise_floor_dbc_hz: -225}
+  lf:    {type: loop_filter, order: 3, bw: 200kHz, phase_margin_deg: 50}
+  vco:
+    type: vco
+    name: LO
+    f0: 1.04GHz
+    kvco: 20MHz
+    fmin: 1.01GHz
+    fmax: 1.09GHz
+    power_dbm: 10
+    phase_noise: [[1kHz, -60], [10kHz, -88], [100kHz, -112], [1MHz, -134], [10MHz, -154]]
+  split: {type: splitter}
+  ndiv:  {type: divider, n: 105}                  # 1.05 GHz / 105 = 10 MHz
+  out:   {type: load}
+wires:
+  - [ref.out, pfd.ref]
+  - [pfd.out, lf.in]
+  - [lf.out, vco.tune]
+  - [vco.out, split.sum]
+  - [split.a, out.in]
+  - [split.b, ndiv.in]
+  - [ndiv.out, pfd.fb]
+layout:
+  ref:   {x: 0, y: 0}
+  pfd:   {x: 150, y: 0}
+  lf:    {x: 300, y: 0}
+  vco:   {x: 450, y: 0}
+  split: {x: 600, y: 0}
+  out:   {x: 750, y: 0}
+  ndiv:  {x: 370, y: 120, flip: true}
