@@ -2,18 +2,6 @@
 
 What hetsim doesn't do yet, and what comes next. Each entry says what happens today, so you can judge whether it matters to your design.
 
-## Known bug
-
-**Low-order Chebyshev II filters can show gain far out of band.** A filter normalises its peak to 0 dB by searching a limited frequency range. If the real peak lies outside that range, the response goes above 0 dB out there. Measured with `stop_db: 60`:
-
-| Filter | Peak gain | At |
-|---|---|---|
-| Bandstop 90–110 MHz, order 1 | +25.3 dB | 1 kHz |
-| Bandstop 90–110 MHz, order 2 | +0.12 dB | 1.25 kHz |
-| Lowpass 1 GHz, order 1 | +3.0 dB | 1 kHz |
-
-Butterworth and elliptic filters of orders 1, 2, 3 and 5 stayed within 0.01 dB of 0 dB in all four response types, as did Chebyshev II at orders 3 and 5. The fix is to find the peak on the normalised prototype, where its location is known.
-
 ## Next up
 
 In priority order:

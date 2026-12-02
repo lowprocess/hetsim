@@ -171,8 +171,7 @@ class Filter(TwoPort):
         self._z, self._p, self._logk = np.asarray(z), np.asarray(p), math.log10(abs(k))
         # normalise so the passband peak sits at 0 dB (bandpass gain constant isn't 1 at f0 for all families)
         self._norm = 0.0
-        probe = self._probe_freqs(wn)
-        self._norm = -float(np.max(self._raw_db(probe)))
+        self._norm = -float(np.max(self._raw_db(self._passband_freqs(wn))))
         if self.reactive:
             self._wn = wn
             self._proto = signal.iirfilter(self.order, 1.0, btype="lowpass", analog=True, ftype=self.family,
@@ -180,12 +179,27 @@ class Filter(TwoPort):
             self._f, self._e = _reflection_poly(self.family, *self._proto)
             self._check_unitary()
 
-    @staticmethod
-    def _probe_freqs(wn):
-        if np.ndim(wn) == 0:
-            return np.geomspace(wn / 1000, wn * 1000, 4001) / (2 * math.pi)
-        lo, hi = wn
-        return np.geomspace(lo / 10, hi * 10, 8001) / (2 * math.pi)
+    def _passband_freqs(self, wn):
+        """Frequencies covering the whole passband, to find its peak on.
+
+        Every family's lowpass prototype has its peak at or below its edge, |x| <= 1: at DC for butter, cheby2
+        and bessel, on a ripple crest for cheby1 and ellip. So the prototype's passband is sampled, down to
+        DC, and mapped to the real filter the way scipy built it. A cheby2 edge is where the stopband begins,
+        which at a low order is far from its corner (a thousand times, at order 1 and 60 dB), so a search over
+        a fixed span around the edge can miss the passband altogether."""
+        x = np.concatenate([np.geomspace(1e-12, 1e-3, 91), np.linspace(1e-3, 1.0, 4001)[1:]])
+        if self.response == "lowpass":
+            w = x * wn
+        elif self.response == "highpass":
+            w = wn / x
+        else:
+            lo, hi = wn
+            w0sq, bw = lo * hi, hi - lo
+            if self.response == "bandpass":       # x = (w^2 - w0^2) / (w bw), the upper half; the lower mirrors it
+                w = (x * bw + np.sqrt((x * bw) ** 2 + 4 * w0sq)) / 2
+            else:                                 # x = w bw / (w0^2 - w^2), the passband below the notch
+                w = 2 * x * w0sq / (bw + np.sqrt(bw * bw + 4 * x * x * w0sq))
+        return w / (2 * math.pi)
 
     def _raw_db(self, f):
         s = 2j * math.pi * np.atleast_1d(np.asarray(f, dtype=float))

@@ -529,3 +529,23 @@ def test_control_ports_carry_no_rf():
     assert len(r["src.sweep"]) == 0 and len(r["det.out"]) == 0
     td = c.simulate_td(resolution=1e6)
     assert td.spectrum("det.in").peaks(-100) == [] and td.incident_spectrum("det.in").power_at(10e6) == pytest.approx(-10, abs=0.01)
+
+
+def test_filter_peak_is_0_db_for_every_family_order_and_response():
+    """The passband peak is found on the prototype's passband, wherever that lands. A Chebyshev II edge is where
+    the stopband begins, a thousand times past the corner at order 1 and 60 dB, and a search around the edge
+    once missed the passband and normalised to the wrong level: +25 dB of gain far from a notch."""
+    wide = np.geomspace(1.0, 1e13, 60001)
+    for family in ("butter", "cheby1", "cheby2", "ellip", "bessel"):
+        for order in (1, 2, 3, 5):
+            for kw in (dict(response="lowpass", fc="1GHz"), dict(response="highpass", fc="1GHz"),
+                       dict(response="bandpass", f1="90MHz", f2="110MHz"), dict(response="bandstop", f1="90MHz", f2="110MHz")):
+                f = Filter(family=family, order=order, stop_db=60, **kw)
+                near = np.linspace(80e6, 120e6, 4001) if kw["response"] == "bandpass" else wide
+                peak = f.s21_db(np.concatenate([wide, near])).max()
+                assert -0.06 < peak < 1e-3, (family, order, kw)       # never above 0 dB; the grid's nearest point to a crest
+    notch = Filter(response="bandstop", family="cheby2", order=1, f1="90MHz", f2="110MHz", stop_db=60)
+    assert notch.s21_db(1e3)[0] == pytest.approx(0.0, abs=1e-3) and notch.s21_db(100e6)[0] < -60     # it was +25.3 dB
+    low = Filter(response="lowpass", family="cheby2", order=1, fc="1GHz", stop_db=60)
+    assert low.s21_db(1e3)[0] == pytest.approx(0.0, abs=1e-4) and low.s21_db(1e9)[0] == pytest.approx(-60, abs=0.01)
+    assert low.s21_db(1e6)[0] == pytest.approx(-3.01, abs=0.01)                                      # its corner, at fc / 1000

@@ -1063,7 +1063,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 ## Tests
 
-`pytest tests` runs 486 checks. They compare against hand-calculated values:
+`pytest tests` runs 487 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add
