@@ -436,6 +436,13 @@ def test_pll_window_and_analysis_dialog(app, tmp_path):
         d.pick.setCurrentIndex(5)
         assert d.plot.chart["id"] == "pn" and d.plot.chart["x_log"]
         d.grab()                                                   # the logarithmic axis paints
+        d.max_spur.setText("-80")
+        d.run_pll_opt()                                            # a loop filter chosen within the limits typed
+        assert "reference spur below -80 dBc" in d.out.toPlainText() and "chosen" in d.out.toPlainText()
+        assert d.plot.chart["id"] == "rms" and d.pick.count() == 3
+        d.max_hump.setText("0.01")                                 # asked for flatter than this loop can be
+        d.run_pll_opt()
+        assert "within the limits" in d.out.toPlainText()
         d.close()
     finally:
         _dispose(w, app)

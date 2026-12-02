@@ -10,7 +10,10 @@ blocks:
     tones:
       - {name: REF, freq: 10MHz, power: 0, phase_noise: [[100Hz, -125], [1kHz, -145], [10kHz, -155], [100kHz, -160], [10MHz, -160]]}
   pfd:   {type: phase_detector, mode: pfd, icp_ma: 1, leakage_na: 5, noise_floor_dbc_hz: -225}
-  lf:    {type: loop_filter, order: 3, bw: 200kHz, phase_margin_deg: 50}
+  # chosen for a flat noise profile, by
+  #   python -m hetsim pll examples/pll_divider_loop.yaml --optimise --max-hump 1 --max-spur -115 --noise-slack 0.05 --from 1.03GHz
+  # and rounded. Without --noise-slack it takes 128 kHz at 75 degrees: 3 % less phase error, and 66 µs to lock for this one's 39
+  lf:    {type: loop_filter, order: 3, bw: 160kHz, phase_margin_deg: 70}
   vco:
     type: vco
     name: LO

@@ -54,7 +54,7 @@ def options(model) -> dict:
 
 
 def analyse(model, req: dict) -> dict:
-    """req: kind (noise | wires | match | budget | vary | tolerance | pll), params (slider edits), and what the kind needs.
+    """req: kind (noise | wires | match | budget | vary | tolerance | pll | pll_opt), params (slider edits), and what the kind needs.
     Returns {text, charts}; {error} for anything the circuit or the request can't answer."""
     try:
         return _run(model, req)
@@ -91,6 +91,8 @@ def _run(model, req: dict) -> dict:
                    [("Return loss", sw.return_loss_db)])]}
     if kind == "pll":
         return _pll(c, req)
+    if kind == "pll_opt":
+        return _pll_opt(c, req)
     kw = dict(source=source, tone=tone, port=port, bw=req.get("bw") or None, offset=req.get("offset") or None,
               snr_db=float(req.get("snr") if req.get("snr") not in (None, "") else 10.0))
     if kind == "budget":
@@ -176,6 +178,31 @@ def _pll(c, req: dict) -> dict:
         charts.append(_chart("pn", f"{name}: phase noise at {_ff(p.freq)}", p.offsets.tolist(), "Offset", "Hz", "dBc/Hz",
                              series, "Phase noise (dBc/Hz)", x_log=True))
     return {"text": text, "charts": charts}
+
+
+def _pll_opt(c, req: dict) -> dict:
+    """A loop filter chosen for the least phase noise and quickest lock. req: vco, start, max_peaking, max_spur,
+    max_hump."""
+    from ..pll import PLLError, optimise_loop_filter
+    num = lambda k, default=None: float(req[k]) if req.get(k) not in (None, "") else default  # noqa: E731
+    try:
+        ch = optimise_loop_filter(c, req.get("vco") or None, max_peaking_db=num("max_peaking", 1.5),
+                                  max_spur_dbc=num("max_spur"), max_hump_db=num("max_hump"),
+                                  start=parse_freq(req["start"]) if req.get("start") else None)
+    except PLLError as e:
+        raise ValueError(str(e)) from None
+    rows = sorted((r for r in ch.rows if r["phase_margin"] == ch.phase_margin and math.isfinite(r["rms_deg"])),
+                  key=lambda r: r["bw"])
+    x = [r["bw"] for r in rows]
+    name = f"at {ch.phase_margin:g}° of margin"
+    charts = [_chart("rms", f"{ch.vco}: rms phase error against loop bandwidth", x, "Loop bandwidth", "Hz", "deg",
+                     [(name, [r["rms_deg"] for r in rows])], "rms phase error (deg)", x_log=True)]
+    charts.append(_chart("hump", f"{ch.vco}: hump in the phase noise against loop bandwidth", x, "Loop bandwidth", "Hz",
+                         "dB", [(name, [r["hump_db"] for r in rows])], "Noise hump (dB)", x_log=True))
+    if any(r["spur_dbc"] is not None for r in rows):
+        charts.append(_chart("spur", f"{ch.vco}: worst spur against loop bandwidth", x, "Loop bandwidth", "Hz", "dBc",
+                             [(name, [r["spur_dbc"] for r in rows])], "Worst spur (dBc)", x_log=True))
+    return {"text": ch.table() + "\n\nSet the loop filter's bw and phase_margin_deg to these to use it.", "charts": charts}
 
 
 def _ff(f: float) -> str:

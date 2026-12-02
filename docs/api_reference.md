@@ -55,8 +55,11 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |
 | `PLL.kappa`, `tau0`, `modulator`, `offset`, `feedback` | The detector's gain and standing offset with a real pump, the fractional-N modulator, and an offset loop's feedback |
 | `PLL.open_loop(f)`, `closed_loop(f)`, `error(f)` | The loop's gain, lowpass and highpass |
+| `PLL.peaking` | How far the closed loop and the error response rise at the loop's corner, dB |
+| `PLL.noise_hump` | How far the phase noise climbs back up as the offset grows, dB; 0 for a profile that only falls |
+| `optimise_loop_filter(circuit, vco, ...)` | `LoopChoice`: the bandwidth and phase margin with the least phase noise and quickest lock within limits on peaking, spurs and noise hump (`max_peaking_db`, `max_spur_dbc`, `max_hump_db`, `noise_slack`); `.table()`, `.apply(circuit)`, `.hump_cost()` |
 | `PLL.spurs()`, `noise`, `phase_noise(offset)`, `integrated_noise()` | Reference spurs and phase noise by contribution |
-| `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips` |
+| `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips`, `overshoot` |
 | `PLL.summary()`, `noise_table()` | Text output |
 
 ## Analyses

@@ -289,12 +289,12 @@ summary { transition: background 0.4s; }
     <label>Budget</label><div class="row"><input type="text" id="anbw" placeholder="channel, e.g. 200kHz (empty: per Hz)"><input type="text" id="anoff" placeholder="blocker offset, e.g. 1MHz (empty: in-band)"></div>
     <label>Look into</label><div class="row"><select id="anlook"></select><input type="text" id="anrange" placeholder="VSWR sweep, e.g. 88MHz:108MHz"></div>
     <label>Vary</label><div class="row"><select id="anvary"></select> from <input type="text" id="anfrom" size="6"> to <input type="text" id="anto" size="6"> points <input type="number" id="anpts" value="11" min="2" max="101" style="width:64px"></div>
-    <label>PLL</label><div class="row"><select id="anvco" title="The loop to analyse, by its VCO"></select><input type="text" id="anstart" placeholder="lock transient starts from, e.g. 100MHz (empty: free-running, or one divider step away)"></div>
+    <label>PLL</label><div class="row"><select id="anvco" title="The loop to analyse, by its VCO"></select><input type="text" id="anstart" placeholder="lock transient starts from, e.g. 100MHz (empty: free-running, or one divider step away)"><input type="text" id="anpeak" size="5" value="1.5" title="Optimise: how far the loop's response may rise at its corner, dB"> dB peaking <input type="text" id="anspur" size="6" placeholder="any" title="Optimise: keep the worst spur below this, dBc"> dBc spur <input type="text" id="anhump" size="5" placeholder="any" title="Optimise: how far the phase noise may climb back up with offset, dB. A small figure asks for a profile that falls away flat"> dB hump</div>
     <label>Tolerances</label><div class="row"><span id="antols"></span> runs <input type="number" id="anruns" value="200" min="2" style="width:80px"><input type="text" id="anspecs" placeholder="limits for the yield, e.g. nf_db&lt;=4, sfdr_db&gt;=80"></div>
   </div>
   <div id="anbtns">
     <button data-k="noise">Noise figure</button><button data-k="wires">VSWR at every wire</button><button data-k="match">VSWR sweep</button>
-    <button data-k="budget">Receiver budget</button><button data-k="vary">Vary parameter</button><button data-k="tolerance">Monte Carlo</button><button data-k="pll" title="Lock, bandwidth and phase margin, reference spurs, phase noise and the lock transient">PLL loop</button>
+    <button data-k="budget">Receiver budget</button><button data-k="vary">Vary parameter</button><button data-k="tolerance">Monte Carlo</button><button data-k="pll" title="Lock, bandwidth and phase margin, reference spurs, phase noise and the lock transient">PLL loop</button><button data-k="pll_opt" title="Choose the loop bandwidth and phase margin for the least phase noise and quickest lock, within the limits beside the VCO">Optimise loop filter</button>
     <select id="anpick" title="Which chart to show"></select>
     <button id="anclose" class="end">Close</button>
   </div>
@@ -2066,6 +2066,7 @@ async function anRun(kind) {
   if (kind === "budget" || kind === "vary" || kind === "tolerance") Object.assign(q, { port: $("anport").value, bw: $("anbw").value.trim(), offset: $("anoff").value.trim() });
   if (kind === "vary") Object.assign(q, { param: $("anvary").value, from: $("anfrom").value, to: $("anto").value, points: +$("anpts").value });
   if (kind === "pll") Object.assign(q, { vco: $("anvco").value, start: $("anstart").value.trim() });
+  if (kind === "pll_opt") Object.assign(q, { vco: $("anvco").value, start: $("anstart").value.trim(), max_peaking: $("anpeak").value.trim(), max_spur: $("anspur").value.trim(), max_hump: $("anhump").value.trim() });
   if (kind === "tolerance") Object.assign(q, { runs: +$("anruns").value, specs: $("anspecs").value.split(",").map((s) => s.trim()).filter(Boolean) });
   $("anout").textContent = "working…";
   let d;

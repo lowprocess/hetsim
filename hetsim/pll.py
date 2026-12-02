@@ -156,9 +156,10 @@ class Transient:
     t: np.ndarray
     freq: np.ndarray          # VCO frequency, Hz
     vtune: np.ndarray         # tuning voltage
-    phase_error: np.ndarray   # at the phase detector, radians
+    phase_error: np.ndarray   # at the phase detector, radians; a phase-frequency detector's stays within a cycle
     target: float             # the lock frequency
     start: float
+    cycle_slips: int = 0      # whole cycles of phase the loop lost on the way in
 
     def lock_time(self, tol=None) -> float | None:
         """Time after which the frequency stays within `tol` Hz of the lock frequency (default: 1 ppm
@@ -174,9 +175,10 @@ class Transient:
         return self.lock_time() is not None
 
     @property
-    def cycle_slips(self) -> int:
-        e = self.phase_error
-        return int(round((abs(e).max() if len(e) else 0.0) // (2 * math.pi)))
+    def overshoot(self) -> float:
+        """How far the frequency goes past the lock frequency on its way in, Hz (0: it never passes it)."""
+        err = (self.freq - self.target) * (1 if self.start < self.target else -1)
+        return float(max(err.max(), 0.0)) if len(err) else 0.0
 
 
 @dataclass
@@ -267,10 +269,32 @@ class PLL:
             self.bandwidth = self.phase_margin = None
             return
         i = down[-1]
-        fc = brentq(lambda x: abs(self.open_loop(10 ** x)[0]) - 1, math.log10(f[i]), math.log10(f[i + 1]))
+        # bracketed a grid point wider than the crossing: rounding can put it exactly on one
+        fc = brentq(lambda x: abs(self.open_loop(10 ** x)[0]) - 1, math.log10(f[max(i - 1, 0)]),
+                    math.log10(f[min(i + 2, len(f) - 1)]))
         self.bandwidth = 10 ** fc
         ph = math.degrees(cmath.phase(self.open_loop(self.bandwidth)[0]))
         self.phase_margin = (ph + 360.0) % 360.0 - 180.0
+
+    @property
+    def peaking(self) -> tuple[float, float] | None:
+        """How far the loop's two responses rise above one near its bandwidth, in dB: (closed loop, error).
+        The first lifts the reference's and detector's noise there and the second the VCO's: together they
+        are the bump in the phase noise at the loop's corner, and the overshoot in its lock transient.
+        More phase margin lowers both."""
+        if not self.bandwidth:
+            return None
+        f = np.geomspace(self.bandwidth / 100, self.bandwidth * 30, 500)
+        return (float(20 * np.log10(np.abs(self.closed_loop(f)).max())),
+                float(20 * np.log10(np.abs(self.error(f)).max())))
+
+    @property
+    def noise_hump(self) -> float:
+        """How far the phase noise climbs back up as the offset grows, in dB: 0 for a profile that only falls.
+        A loop too narrow to hold its VCO down to its own floor has a hump of VCO noise at its corner; a wide
+        one with little phase margin has a smaller one, from its peaking."""
+        y = self.noise.get("total")
+        return float(np.max(y - np.minimum.accumulate(y))) if y is not None and len(y) else 0.0
 
     # -- spurs and noise ----------------------------------------------------
     def spurs(self) -> list[tuple[float, float]]:
@@ -356,15 +380,38 @@ class PLL:
         hi = math.inf if self.fmax is None else self.fmax
 
         def mean_drive(e0, e1):
-            """The detector's output averaged while the error moves from e0 to e1."""
+            """The detector's output averaged while the error moves from e0 to e1, where it leaves the error, and
+            the cycles slipped on the way.
+
+            A phase-frequency detector has no memory of whole cycles. Once the error passes a full cycle it
+            starts again from zero on the same side, so its output keeps the sign of the frequency error, and
+            when that error turns round, the output turns with it at once. The error is therefore kept within
+            one cycle either way, and each wrap is a cycle slipped."""
             if not pfd:
-                return kd_full * (math.sin(e0) if abs(e1 - e0) < 1e-9 else (math.cos(e0) - math.cos(e1)) / (e1 - e0))
+                mean = math.sin(e0) if abs(e1 - e0) < 1e-9 else (math.cos(e0) - math.cos(e1)) / (e1 - e0)
+                return kd_full * mean, e1, 0
             x0, x1 = e0 / two_pi, e1 / two_pi
-            if abs(x1 - x0) < 1e-9:
-                part = _pump(x0, dz, mismatch)
+            dx = x1 - x0
+            if abs(dx) < 1e-9:
+                return kd_full * _pump(x0, dz, mismatch) + standing, e1, 0
+            area, slipped = 0.0, 0
+            if dx > 0:
+                if x0 < 0:                       # up through the early side to zero...
+                    area += _pump_int(min(x1, 0.0), dz, mismatch) - _pump_int(x0, dz, mismatch)
+                if x1 > 0:                       # ...then the late side's sawtooth, as many teeth as it takes
+                    area += _pump_int(x1, dz, mismatch) - _pump_int(max(x0, 0.0), dz, mismatch)
+                if x1 >= 1:
+                    slipped = int(x1)
+                    x1 -= slipped
             else:
-                part = (_pump_int(x1, dz, mismatch) - _pump_int(x0, dz, mismatch)) / (x1 - x0)
-            return kd_full * part + standing
+                if x0 > 0:
+                    area += _pump_int(max(x1, 0.0), dz, mismatch) - _pump_int(x0, dz, mismatch)
+                if x1 < 0:
+                    area += _pump_int(x1, dz, mismatch) - _pump_int(min(x0, 0.0), dz, mismatch)
+                if x1 <= -1:
+                    slipped = int(-x1)
+                    x1 += slipped
+            return kd_full * area / dx + standing, x1 * two_pi, slipped
 
         def vco_freq(x_, u):
             v = g * (float(c0 @ x_) + d0 * u) if ns else g * d0 * u
@@ -379,24 +426,25 @@ class PLL:
         if ns:
             f_now, v_now = min(max(f_start, lo), hi), v_start
         else:               # a wire: the tuning voltage is the detector's output, at once
-            f_now, v_now = vco_freq(x, mean_drive(err, err))
+            f_now, v_now = vco_freq(x, mean_drive(err, err)[0])
         fs[0], vs[0], es[0] = f_now, v_now, err
+        slips = 0
         for i in range(1, steps + 1):
             for _ in range(sub):
                 w0 = two_pi * (target - f_now) / n
                 # predictor: the error's rate from where the VCO is; corrector: the mean of that and where it gets to
-                e1 = err + w0 * h
-                u = mean_drive(err, e1)
+                u, _, _ = mean_drive(err, err + w0 * h)
                 xp = ad @ x + bd * u if ns else x
                 fp, _ = vco_freq(xp, u)
-                e1 = err + (w0 + two_pi * (target - fp) / n) * h / 2
-                u = mean_drive(err, e1)
+                u, err, slipped = mean_drive(err, err + (w0 + two_pi * (target - fp) / n) * h / 2)
+                slips += slipped
                 if ns:
                     x = ad @ x + bd * u
                 f_now, v_now = vco_freq(x, u)
-                err = e1
             fs[i], vs[i], es[i] = f_now, v_now, err
-        return Transient(ts, fs, vs, es, self.target, f_start)
+        if not pfd:         # a mixer-type detector's error runs on: every turn of it is a cycle slipped
+            slips = int(np.abs(es).max() // two_pi) if len(es) else 0
+        return Transient(ts, fs, vs, es, self.target, f_start, slips)
 
     # -- text ---------------------------------------------------------------
     def summary(self) -> str:
@@ -404,7 +452,7 @@ class PLL:
                                              else f"NOT locked ({self.reason}); VCO at {fmt_freq(self.freq, 10)}")
         rows = []
         if self.reference:
-            rdiv = f" / {self.r:.10g}" if abs(self.r - 1) > 1e-12 else ""
+            rdiv = "" if abs(self.r - 1) < 1e-12 else f" / {self.r:.10g}" if self.r > 1 else f" x {1 / self.r:.10g}"
             rows.append(("reference", f"{self.ref_tone} {fmt_freq(self.f_ref, 10)} from {self.reference}{rdiv}: "
                                       f"{fmt_freq(self.f_pd, 10)} at {self.detector}"))
             wants = f", so the loop wants {fmt_freq(self.target, 10)}" if not self.locked and self.target else ""
@@ -430,7 +478,8 @@ class PLL:
         if self.filter_text:
             rows.append(("loop filter", self.filter_text))
         if self.bandwidth:
-            rows.append(("loop", f"bandwidth {fmt_freq(self.bandwidth, 4)}, phase margin {self.phase_margin:.1f}°"))
+            rows.append(("loop", f"bandwidth {fmt_freq(self.bandwidth, 4)}, phase margin {self.phase_margin:.1f}°, "
+                                 f"peaking {self.peaking[0]:.1f} dB"))
         elif self.detector:
             rows.append(("loop", "the open-loop gain never crosses one"))
         sp = self.spurs() if self.locked else []
@@ -447,7 +496,8 @@ class PLL:
             rms = self.integrated_noise()
             if rms:
                 rows.append(("", f"{rms[0]:.3g}° rms, {fmt_si(rms[1], 's', 3)} rms jitter, "
-                                 f"{fmt_freq(self.offsets[0])} to {fmt_freq(self.offsets[-1])}"))
+                                 f"{fmt_freq(self.offsets[0])} to {fmt_freq(self.offsets[-1])}" +
+                             (f"; a hump of {self.noise_hump:.1f} dB" if self.noise_hump >= 0.5 else "; no hump")))
         w = max(len(k) for k, _ in rows)
         text = head + "\n" + "\n".join(f"  {k:<{w}}  {v}" for k, v in rows)
         return text + "".join(f"\n  note: {m}" for m in self.warnings)
@@ -803,7 +853,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
         if pll.phase_margin < PM_WARN:
             pll.warnings.append(f"phase margin is only {pll.phase_margin:.0f}°: the loop rings, and its noise peaks "
                                 f"near {fmt_freq(pll.bandwidth, 3)}")
-        if pll.bandwidth > BW_LIMIT * pll.f_pd:
+        if pll.bandwidth > BW_LIMIT * pll.f_pd * (1 + 1e-6):
             pll.warnings.append(f"loop bandwidth {fmt_freq(pll.bandwidth, 3)} is over a tenth of the comparison "
                                 f"frequency {fmt_freq(pll.f_pd, 4)}: a real loop samples once a cycle and is less "
                                 "stable than this continuous model says")
@@ -850,4 +900,203 @@ def resolve(circuit) -> dict[str, PLL]:
     return {n: p for n, p in done.items() if p is not None}
 
 
-__all__ = ["PLL", "PLLError", "Transient", "resolve", "trace_origin", "trace_tune"]
+# ---------------------------------------------------------------- choosing a loop filter
+@dataclass
+class LoopChoice:
+    """A loop filter chosen by optimise_loop_filter(), with what was tried on the way.
+
+    rows: one per (bandwidth, phase margin) tried: {bw, phase_margin, rms_deg, peaking_db, spur_dbc, ok,
+    why}, where `ok` says it met the limits and `why` names the one it didn't. The lock time is on the chosen
+    row and on those near enough in noise to have been timed."""
+    vco: str
+    loop_filter: str
+    order: int
+    pole_ratio: float
+    bw: float
+    phase_margin: float
+    rms_deg: float
+    peaking_db: float
+    spur_dbc: float | None
+    lock_time: float | None
+    cycle_slips: int
+    overshoot: float             # how far the frequency passes the lock frequency on the way in, Hz
+    before: dict
+    rows: list
+    limits: dict
+    hump_db: float = 0.0         # how far its phase noise climbs back up with offset (PLL.noise_hump)
+
+    def block(self):
+        """The loop filter chosen, as a block."""
+        from .blocks.pll import LoopFilter
+        return LoopFilter(order=self.order, bw=self.bw, phase_margin_deg=self.phase_margin, pole_ratio=self.pole_ratio)
+
+    def apply(self, circuit) -> None:
+        """Put the chosen filter into the circuit, in place of the loop's own."""
+        circuit.replace(self.loop_filter, self.block())
+
+    def netlist_line(self) -> str:
+        ratio = "" if self.pole_ratio == 1 else f", pole_ratio: {self.pole_ratio:g}"
+        return (f"{self.loop_filter}: {{type: loop_filter, order: {self.order}, bw: {self.bw:.6g}, "
+                f"phase_margin_deg: {self.phase_margin:g}{ratio}}}")
+
+    def table(self) -> str:
+        def line(tag, r):
+            lock = "" if "lock_time" not in r else "not locked" if r["lock_time"] is None else \
+                f"{r['lock_time'] * 1e6:.1f} µs" + (f", {r['cycle_slips']} cycle slip{'s' if r['cycle_slips'] > 1 else ''}" if r.get("cycle_slips") else "") + \
+                (f", overshoot {fmt_freq(r['overshoot'], 3)}" if r.get("overshoot") else "")
+            spur = "none" if r.get("spur_dbc") is None else f"{r['spur_dbc']:.1f} dBc"
+            return (f"  {tag:<8}{fmt_freq(r['bw'], 4):>10}  {r['phase_margin']:>6.0f}°  {r['rms_deg']:>9.4f}°  "
+                    f"{r['peaking_db']:>7.1f} dB  {r.get('hump_db', float('nan')):>6.1f} dB  {spur:>12}  {lock}")
+        now = dict(bw=self.bw, phase_margin=self.phase_margin, rms_deg=self.rms_deg, peaking_db=self.peaking_db,
+                   spur_dbc=self.spur_dbc, lock_time=self.lock_time, cycle_slips=self.cycle_slips,
+                   overshoot=self.overshoot, hump_db=self.hump_db)
+        lim = self.limits
+        text = [f"loop filter for {self.vco}: order {self.order}, loop bandwidth {fmt_freq(self.bw, 4)}, "
+                f"phase margin {self.phase_margin:g}°",
+                f"  limits: bandwidth up to {fmt_freq(lim['bw_max'], 4)} ({lim['bw_limit']:g} of the comparison "
+                f"frequency), peaking up to {lim['max_peaking_db']:g} dB" +
+                (f", reference spur below {lim['max_spur_dbc']:g} dBc" if lim["max_spur_dbc"] is not None else "") +
+                (f", noise hump up to {lim['max_hump_db']:g} dB" if lim.get("max_hump_db") is not None else ""),
+                f"  {'':<8}{'bandwidth':>10}  {'margin':>7}  {'rms phase':>10}  {'peaking':>10}  {'hump':>9}  "
+                f"{'worst spur':>12}  lock",
+                line("before", self.before), line("chosen", now), "",
+                "  the least rms phase error at each phase margin tried (* within the limits):"]
+        for pm in sorted({r["phase_margin"] for r in self.rows}):
+            rs = [r for r in self.rows if r["phase_margin"] == pm]
+            ok = [r for r in rs if r["ok"]]
+            best = min(ok or rs, key=lambda r: r["rms_deg"])
+            text.append(line("*" if best["ok"] else best["why"][:8], best))
+        cost = self.hump_cost()
+        if cost is not None:
+            text += ["", f"  the hump limit costs noise here: {fmt_freq(cost['bw'], 4)} at {cost['phase_margin']:g}° has "
+                         f"{cost['rms_deg']:.4f}° rms, with a hump of {cost['hump_db']:.1f} dB. A flat profile with the "
+                         f"lower noise needs a wider loop than {fmt_freq(lim['bw_max'], 4)}: compare at a higher frequency"]
+        text += ["", "  netlist:  " + self.netlist_line()]
+        return "\n".join(text)
+
+    def hump_cost(self) -> dict | None:
+        """The quietest filter tried that only the hump limit ruled out, when it has under 0.8 of the chosen one's
+        rms phase error: a profile can be made to fall all the way by narrowing the loop until it follows the
+        VCO's own, which is flat and far from quiet."""
+        humped = [r for r in self.rows if r["why"] == "hump"]
+        quiet = min(humped, key=lambda r: r["rms_deg"], default=None)
+        return quiet if quiet is not None and quiet["rms_deg"] < 0.8 * self.rms_deg else None
+
+
+def _loop_figures(circuit, vco: str, start=None, timed: bool = False) -> dict | None:
+    """One loop as the optimiser sees it; None when it doesn't lock."""
+    p = circuit.resolve().get(vco)
+    if p is None or not p.locked or not p.bandwidth:
+        return None
+    noise = p.integrated_noise()
+    sp = p.spurs()
+    r = dict(bw=p.bandwidth, phase_margin=p.phase_margin, rms_deg=noise[0] if noise else 0.0,
+             peaking_db=max(p.peaking), spur_dbc=max((d for _, d in sp), default=None), f_pd=p.f_pd,
+             hump_db=p.noise_hump)
+    if timed:
+        hop = start if start is not None else (p.f0 if abs(p.f0 - p.target) > 1e-6 * p.target else p.target - p.f_pd * p.n)
+        tr = p.transient(start=hop, duration=60.0 / p.bandwidth, points=600)
+        r.update(lock_time=tr.lock_time(), cycle_slips=tr.cycle_slips, overshoot=tr.overshoot)
+    return r
+
+
+def optimise_loop_filter(circuit, vco: str | None = None, order: int | None = None, pole_ratio: float | None = None,
+                         bw_limit: float = BW_LIMIT, max_peaking_db: float = 1.5, max_spur_dbc: float | None = None,
+                         max_hump_db: float | None = None, margins=(45, 50, 55, 60, 65, 70, 75, 80, 85), start=None,
+                         noise_slack: float = 0.03, apply: bool = False) -> LoopChoice:
+    """Choose a loop's bandwidth and phase margin for the least phase noise and the quickest lock.
+
+    Every bandwidth up to bw_limit x the comparison frequency is tried with each phase margin, as a loop
+    filter designed for the loop (order and pole_ratio default to those of the filter that is there). A
+    candidate must lock, keep its peaking (see PLL.peaking) within max_peaking_db, and when they are given
+    keep its worst spur below max_spur_dbc and the hump in its phase noise (see PLL.noise_hump) within
+    max_hump_db: that last is the limit to set for a noise profile that falls away flat. Among
+    those, the least rms phase error wins; candidates within noise_slack (3 %) of it are then timed locking
+    from `start` (default: the VCO's free-running frequency), and the quickest is chosen.
+
+    Without any phase noise in the circuit there is nothing to weigh, and the widest loop allowed is the
+    quickest. The circuit is left as it was unless apply is set. Returns a LoopChoice; print(choice.table()).
+    """
+    from .blocks.pll import LoopFilter
+    plls = circuit.resolve()
+    if vco is None:
+        if len(plls) != 1:
+            raise PLLError(f"name the loop to optimise by its VCO; loops: {', '.join(plls) or 'none'}")
+        vco = next(iter(plls))
+    p = plls.get(vco)
+    if p is None or p.detector is None or p.target is None:
+        raise PLLError(f"no phase-locked loop around {vco!r}")
+    if p.loop_filter is None:
+        raise PLLError(f"the loop around {vco} has no loop filter block to choose values for")
+    was = circuit.blocks[p.loop_filter]
+    order = was.order if order is None else int(order)
+    pole_ratio = was.pole_ratio if pole_ratio is None else float(pole_ratio)
+    before = _loop_figures(circuit, vco, start, timed=True) or dict(
+        bw=p.bandwidth or 0.0, phase_margin=p.phase_margin or 0.0, rms_deg=float("nan"), peaking_db=float("nan"),
+        spur_dbc=None, lock_time=None, cycle_slips=0, overshoot=0.0, hump_db=float("nan"))
+    bw_max = bw_limit * p.f_pd
+    limits = dict(bw_limit=bw_limit, bw_max=bw_max, max_peaking_db=max_peaking_db, max_spur_dbc=max_spur_dbc,
+                  max_hump_db=max_hump_db)
+
+    def trial(bw, pm, timed=False):
+        circuit.replace(p.loop_filter, LoopFilter(order=order, bw=bw, phase_margin_deg=pm, pole_ratio=pole_ratio))
+        r = _loop_figures(circuit, vco, start, timed)
+        if r is None:
+            return dict(bw=bw, phase_margin=pm, rms_deg=float("inf"), peaking_db=float("inf"), spur_dbc=None, ok=False,
+                        why="no lock", hump_db=float("inf"))
+        r.update(bw=bw, phase_margin=pm, ok=True, why="")
+        if r["peaking_db"] > max_peaking_db + 1e-9:
+            r.update(ok=False, why="peaking")
+        elif max_spur_dbc is not None and r["spur_dbc"] is not None and r["spur_dbc"] > max_spur_dbc:
+            r.update(ok=False, why="spur")
+        elif max_hump_db is not None and r["hump_db"] > max_hump_db + 1e-9:
+            r.update(ok=False, why="hump")
+        return r
+
+    try:
+        import time
+        t0 = time.perf_counter()
+        trial(bw_max / 3, margins[len(margins) // 2])
+        slow = time.perf_counter() - t0 > 0.02          # a long fractional-N pattern: fewer trials
+        bws = sorted({float(f"{b:.3g}") for b in np.geomspace(bw_max / 300, bw_max, 13 if slow else 26)})
+        pms = margins[::2] if slow and len(margins) > 4 else margins
+        rows = [trial(float(bw), float(pm)) for pm in pms for bw in bws]
+        ok = [r for r in rows if r["ok"]]
+        if not ok:
+            # what stands in the way of a flat profile: the hump left by the quietest filter the other limits allow
+            others = [r for r in rows if math.isfinite(r["rms_deg"]) and r["why"] in ("", "hump")]
+            quiet = min(others, key=lambda r: r["rms_deg"], default=None)
+            hint = "" if max_hump_db is None or quiet is None else (
+                f". The quietest filter the other limits allow, {fmt_freq(quiet['bw'], 3)} at {quiet['phase_margin']:g}°, "
+                f"still has a hump of {quiet['hump_db']:.1f} dB. A loop flattens its noise only if it is wide enough "
+                f"to hold the VCO down to the loop's own floor, and this one may be no wider than {fmt_freq(bw_max, 3)}, "
+                f"{bw_limit:g} of its comparison frequency: compare at a higher frequency, or allow more spur")
+            raise PLLError(f"no loop filter of order {order} keeps {vco} locked within the limits: "
+                           f"peaking up to {max_peaking_db:g} dB" +
+                           (f", spurs below {max_spur_dbc:g} dBc" if max_spur_dbc is not None else "") +
+                           (f", a noise hump up to {max_hump_db:g} dB" if max_hump_db is not None else "") +
+                           (hint or ". Loosen one, or try another order"))
+        least = min(r["rms_deg"] for r in ok)
+        # those close enough in noise are timed; a wider loop with less margin locks sooner, so start from those
+        near = sorted((r for r in ok if r["rms_deg"] <= least * (1 + noise_slack) + 1e-12),
+                      key=lambda r: (-r["bw"], r["phase_margin"]))
+        timed = []
+        for r in near[:16 if slow else 48]:
+            t = trial(r["bw"], r["phase_margin"], timed=True)
+            r.update(lock_time=t.get("lock_time"), cycle_slips=t.get("cycle_slips", 0), overshoot=t.get("overshoot", 0.0))
+            timed.append(r)
+        best = min(timed, key=lambda r: (r["lock_time"] is None, r["lock_time"] or 0.0, r["rms_deg"]))
+    finally:
+        circuit.replace(p.loop_filter, was)
+        circuit.resolve()
+    choice = LoopChoice(vco, p.loop_filter, order, pole_ratio, best["bw"], best["phase_margin"], best["rms_deg"],
+                        best["peaking_db"], best["spur_dbc"], best.get("lock_time"), best.get("cycle_slips", 0),
+                        best.get("overshoot", 0.0), before, rows, limits, best["hump_db"])
+    if apply:
+        choice.apply(circuit)
+        circuit.resolve()
+    return choice
+
+
+__all__ = ["PLL", "PLLError", "Transient", "LoopChoice", "optimise_loop_filter", "resolve", "trace_origin", "trace_tune",
+           "trace_paths"]

@@ -122,6 +122,18 @@ def main(argv=None):
     q.add_argument("--duration", help="lock transient: how long to run, seconds (default: 30 / loop bandwidth)")
     q.add_argument("--tol", help="lock means staying within this of the lock frequency, e.g. 1kHz (default: 1 ppm)")
     q.add_argument("--noise", action="store_true", help="also list each contribution to the phase noise by offset")
+    q.add_argument("--optimise", action="store_true",
+                   help="choose the loop bandwidth and phase margin for the least phase noise and quickest lock")
+    q.add_argument("--max-peaking", type=float, default=1.5, metavar="DB",
+                   help="--optimise: how far the loop's response may rise at its corner (default 1.5 dB)")
+    q.add_argument("--max-spur", type=float, metavar="DBC", help="--optimise: keep the worst spur below this")
+    q.add_argument("--max-hump", type=float, metavar="DB",
+                   help="--optimise: how far the phase noise may climb back up with offset; a small figure asks for a "
+                        "profile that falls away flat")
+    q.add_argument("--noise-slack", type=float, default=0.03, metavar="FRACTION",
+                   help="--optimise: how much more rms phase error than the least to accept for a quicker lock "
+                        "(default 0.03)")
+    q.add_argument("--order", type=int, help="--optimise: loop filter order to design (default: the netlist's)")
     q.add_argument("--json", action="store_true")
     q.add_argument("--plot", help="save the lock transient, loop gain and phase noise as a figure (png/svg/pdf)")
 
@@ -373,6 +385,19 @@ def _run_pll(a, circuit):
         print("no phase-locked loop in this netlist: a VCO's tune port needs a phase detector behind it, "
               "through a loop filter", file=sys.stderr)
         return 2
+    if a.optimise:
+        from .pll import PLLError, optimise_loop_filter
+        for name in plls:
+            try:
+                choice = optimise_loop_filter(circuit, name, order=a.order, max_peaking_db=a.max_peaking,
+                                              max_spur_dbc=a.max_spur, max_hump_db=a.max_hump, start=a.start,
+                                              noise_slack=a.noise_slack)
+            except PLLError as e:
+                print(f"{name}: {e}", file=sys.stderr)
+                return 2
+            print(choice.table())
+            print()
+        return 0
     tol = parse_freq(a.tol) if a.tol else None
     doc, runs = {}, {}
     for name, p in plls.items():

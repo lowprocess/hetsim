@@ -65,7 +65,7 @@ In priority order:
 
 ### Phase-locked loops
 
-- **The lock transient is averaged.** It is a phase-domain model with the detector's output averaged over each time step. It has no ripple inside a reference cycle, and no sampling effects, so a loop wider than a tenth of the comparison frequency is less stable than it shows. Such a loop gets a warning.
+- **The lock transient is averaged.** It is a phase-domain model with the detector's output averaged over each time step. It has no ripple inside a reference cycle, and no sampling effects, so a loop wider than a tenth of the comparison frequency is less stable than it shows. Such a loop gets a warning. The linear loop is continuous too: at the tenth, sampling takes about 18° off the phase margin it reports, which is the case for `examples/pll_offset_loop.yaml`, at 5 MHz of a 50 MHz comparison.
 - **An unlocked loop is shown free-running.** The beat note that pulls a real VCO about isn't put on the spectrum. `PLL.transient()` shows it.
 - **Fractional-N modulators start from zero.** The accumulators have no seed and no dither, so a simple fraction gives the short pattern, and the strong spurs, that an undithered part gives. A larger `modulus` holding the same fraction lengthens the pattern. Only MASH orders 1 to 3 are modelled, with one fractional divider per loop and nothing changing its frequency before the detector.
 - **Fractional lines kept as spurs.** A long pattern has thousands of lines. The 24 that reach the VCO most strongly are spurs and the rest are a noise density, so a line just outside that set shows as noise.

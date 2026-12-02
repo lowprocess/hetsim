@@ -895,31 +895,52 @@ def test_flip_and_port_roles_for_the_viewers(tmp_path):
 
 
 def test_divider_loop_against_offset_loop():
-    """The two example loops reach 1.05 GHz from the same reference, detector, VCO and bandwidth; the one with a
-    mixer in its feedback path sees N = 5 where the other sees 105."""
+    """The two example loops reach 1.05 GHz from the same reference, detector and VCO; the one with a mixer in its
+    feedback path compares at 50 MHz with nothing dividing the VCO, where the other divides it by 105."""
     div, _ = load(EXAMPLES / "pll_divider_loop.yaml")
     off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    for c in (div, off):                       # one loop filter specification for both: like with like
+        c.replace("lf", LoopFilter(order=3, bw="200kHz", phase_margin_deg=50))
     rd, ro = div.simulate(), off.simulate()
     pd, po = rd.plls["vco"], ro.plls["vco"]
     assert not rd.warnings and not ro.warnings
     assert pd.freq == pytest.approx(1.05e9) and po.freq == pytest.approx(1.05e9)
-    assert (pd.n, po.n) == pytest.approx((105, 5)) and po.feedback_text == "LO/5 - OFS/5"
+    assert (pd.n, po.n) == pytest.approx((105, 1)) and po.feedback_text == "LO - OFS"
+    assert (pd.f_pd, po.f_pd) == pytest.approx((10e6, 50e6)) and "from ref x 5: 50 MHz at pfd" in po.summary()
     assert pd.bandwidth == pytest.approx(200e3, rel=1e-6) and po.bandwidth == pytest.approx(200e3, rel=1e-6)
-    ratio = 20 * math.log10(105 / 5)                                      # 26.4 dB
-    for part in ("reference", "detector"):                                # multiplied by N, in each loop
-        assert pd.phase_noise(1e4, part) - po.phase_noise(1e4, part) == pytest.approx(ratio, abs=0.01)
+    # the reference's noise is multiplied by 105 in one loop and by 5 in the other; the detector's by 105 and not at all
+    assert pd.phase_noise(1e4, "reference") - po.phase_noise(1e4, "reference") == pytest.approx(20 * math.log10(105 / 5), abs=0.01)
+    # ...where a detector comparing five times as often is 7 dB noisier to begin with
+    assert pd.phase_noise(1e4, "detector") - po.phase_noise(1e4, "detector") == pytest.approx(
+        20 * math.log10(105) - 10 * math.log10(5), abs=0.01)
     assert po.phase_noise(1e4, "offset") == pytest.approx(-138, abs=0.2)  # the offset oscillator's own, as it is
     assert pd.phase_noise(1e4) - po.phase_noise(1e4) > 15                 # so the loop is that much cleaner inside
     assert pd.phase_noise(1e7) == pytest.approx(po.phase_noise(1e7), abs=0.1)     # and no different far outside
-    # the same bandwidth from 21 times the loop gain: 21 times less filter gain, and reference spur
-    assert pd.zpk[2] / po.zpk[2] == pytest.approx(21) and pd.spurs()[0][1] - po.spurs()[0][1] == pytest.approx(ratio, abs=0.01)
+    assert pd.zpk[2] / po.zpk[2] == pytest.approx(105)                    # the same bandwidth from 105 times the loop gain
     # the offset oscillator leaks out: mixer isolation 35 dB, buffer 40 dB, splitter 25 dB below its 7 dBm
     out = ro["split.a"]
     assert out.power("OFS") == pytest.approx(7 - 35 - 40 - 25, abs=0.05)
     assert out.power("OFS") - out.power("LO") == pytest.approx(-100, abs=0.1) and "OFS" not in rd["split.a"]
-    # a hop of 20 MHz is 190 kHz at one detector and 4 MHz at the other
+    # a hop of 20 MHz is 190 kHz at one detector and all 20 MHz at the other, a hundred times its loop bandwidth
     td, to = pd.transient(start="1.03GHz", duration=150e-6), po.transient(start="1.03GHz", duration=150e-6)
-    assert td.cycle_slips == 0 and to.cycle_slips > 10 and td.locked and to.locked and to.lock_time() > 3 * td.lock_time()
+    assert td.cycle_slips == 0 and to.cycle_slips > 100 and td.locked and to.locked and to.lock_time() > 3 * td.lock_time()
+
+
+def test_phase_frequency_detector_forgets_whole_cycles():
+    """A loop pulled in through hundreds of cycle slips arrives with no memory of them: the detector's error stays
+    within a cycle either way, the frequency closes on the lock steadily and barely passes it."""
+    off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    off.replace("lf", LoopFilter(order=3, bw="200kHz", phase_margin_deg=50))
+    tr = off.pll("vco").transient(start="1.03GHz", duration=150e-6)
+    assert np.abs(tr.phase_error).max() < 2 * math.pi and tr.cycle_slips > 100
+    assert tr.locked and tr.overshoot < 1e6                        # 20 MHz of pull-in, well under 1 MHz past
+    pulling = tr.freq[tr.t < 0.8 * tr.lock_time()]
+    assert np.all(np.diff(pulling[::20]) > 0)                      # on its way in it only closes
+    assert abs(tr.phase_error[-1]) < 1e-3
+    # a mixer-type detector's error does run on, and its slips are counted from that
+    c = synth(pd=PhaseDetector(mode="mixer", kd=0.5), lf=LoopFilter(order=2, bw="20kHz"))
+    m = c.pll("vco").transient(start=c.pll("vco").target - 2e3)
+    assert m.cycle_slips == int(np.abs(m.phase_error).max() // (2 * math.pi))
 
 
 def test_names_yaml_reads_as_booleans_are_explained():
@@ -928,3 +949,118 @@ def test_names_yaml_reads_as_booleans_are_explained():
         from_dict({"blocks": {False: {"type": "load"}}})
     with pytest.raises(ValueError, match="its name False isn't text"):
         from_dict({"blocks": {"s": {"type": "source", "tones": [{"name": False, "freq": 1e6}]}}})
+
+
+def test_peaking_follows_the_phase_margin():
+    """The closed loop's rise at its corner is what bumps the phase noise there; margin takes it down."""
+    peak = lambda pm: synth(lf=LoopFilter(order=3, bw="5kHz", phase_margin_deg=pm)).pll("vco").peaking  # noqa: E731
+    low, mid, high = peak(45), peak(60), peak(75)
+    assert low[0] > mid[0] > high[0] > 0 and low[1] > mid[1] > high[1] > 0
+    assert low[0] == pytest.approx(3.3, abs=0.15) and high[0] == pytest.approx(0.9, abs=0.15)
+    assert "peaking 2.6 dB" in synth().pll("vco").summary()        # the closed loop's rise at 50 degrees
+
+
+def test_noise_hump_measures_how_far_the_profile_climbs_back():
+    off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    flat = off.pll("vco")
+    assert flat.noise_hump < 1.0 and "a hump of 0.7 dB" in flat.summary()
+    y = flat.noise["total"][flat.offsets >= 1e5]
+    assert y.max() - y[0] < 1.0                                    # past 100 kHz it never rises 1 dB above where it was
+    off.replace("lf", LoopFilter(order=3, bw="200kHz", phase_margin_deg=50))        # too narrow to hold the VCO down
+    assert off.pll("vco").noise_hump == pytest.approx(13.8, abs=0.3)
+    div, _ = load(EXAMPLES / "pll_divider_loop.yaml")
+    assert div.pll("vco").noise_hump < 1.0
+    assert synth(noise=False).pll("vco").noise_hump == 0.0         # nothing to climb
+
+
+def test_optimiser_flattens_the_offset_loop_and_speeds_its_lock():
+    from hetsim import optimise_loop_filter
+    off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    off.replace("lf", LoopFilter(order=3, bw="200kHz", phase_margin_deg=50))        # where it started
+    ch = optimise_loop_filter(off, start="1.03GHz", max_hump_db=1.0)
+    assert off["lf"].bw == pytest.approx(200e3) and off.pll("vco").bandwidth == pytest.approx(200e3, rel=1e-6)   # untouched
+    b = ch.before
+    assert (b["bw"], b["phase_margin"]) == pytest.approx((200e3, 50), rel=1e-4) and b["cycle_slips"] > 100
+    assert b["hump_db"] == pytest.approx(13.8, abs=0.3)
+    # as wide as the comparison frequency allows, with a great deal of margin: half the noise, no hump, a lock
+    # an order of magnitude sooner without a slip, at the price of the spur
+    assert ch.bw == pytest.approx(5e6) and ch.phase_margin == 85 and ch.limits["bw_max"] == pytest.approx(5e6)
+    assert ch.rms_deg < 0.5 * b["rms_deg"] and ch.peaking_db < 0.5 and ch.hump_db <= 1.0
+    assert ch.lock_time < b["lock_time"] / 10 and ch.cycle_slips == 0
+    assert b["spur_dbc"] < -150 and -115 < ch.spur_dbc < -105
+    # every row obeys the limits it is marked as meeting
+    assert all(r["peaking_db"] <= 1.5 + 1e-6 and r["hump_db"] <= 1.0 + 1e-6 for r in ch.rows if r["ok"])
+    assert any(r["why"] == "hump" for r in ch.rows) and any(r["why"] == "peaking" for r in ch.rows)
+    text = ch.table()
+    assert "before" in text and "chosen" in text and "noise hump up to 1 dB" in text
+    assert "netlist:  lf: {type: loop_filter, order: 3, bw: 5e+06, phase_margin_deg: 85}" in text
+    # the netlist ships with that choice
+    shipped = load(EXAMPLES / "pll_offset_loop.yaml")[0].pll("vco")
+    assert shipped.bandwidth == pytest.approx(ch.bw, rel=1e-6) and shipped.phase_margin == pytest.approx(85, abs=0.01)
+    noise_peak = lambda p: p.noise["total"][(p.offsets > 2e4) & (p.offsets < 3e6)].max()  # noqa: E731
+    assert noise_peak(shipped) < noise_peak(off.pll("vco")) - 15                     # the bump, gone
+    ch.apply(off)
+    assert off.pll("vco").bandwidth == pytest.approx(ch.bw, rel=1e-6)
+
+
+def test_optimiser_trades_a_little_noise_for_lock_time_in_the_divider_loop():
+    from hetsim import PLLError, optimise_loop_filter
+    div, _ = load(EXAMPLES / "pll_divider_loop.yaml")
+    quiet = optimise_loop_filter(div, start="1.03GHz", max_hump_db=1.0, max_spur_dbc=-115)
+    quick = optimise_loop_filter(div, start="1.03GHz", max_hump_db=1.0, max_spur_dbc=-115, noise_slack=0.05)
+    assert (quiet.phase_margin, quick.phase_margin) == (75, 70) and quiet.bw < quick.bw
+    assert quick.rms_deg < 1.05 * quiet.rms_deg and quick.lock_time < 0.7 * quiet.lock_time
+    assert quiet.hump_db <= 1.0 and quick.hump_db <= 1.0 and max(quiet.spur_dbc, quick.spur_dbc) <= -115
+    shipped = div.pll("vco")                                       # the netlist carries the quick one, rounded
+    assert shipped.bandwidth == pytest.approx(quick.bw, rel=0.02) and shipped.phase_margin == pytest.approx(70, abs=0.01)
+    assert quiet.hump_cost() is None and "costs noise" not in quiet.table()
+    # a loop that can't be made wide enough is flat only by following its VCO, and the table says what that costs
+    off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    narrow = optimise_loop_filter(off, max_hump_db=1.0, bw_limit=0.01)                 # no wider than 500 kHz
+    cost = narrow.hump_cost()
+    assert narrow.bw < 10e3 and narrow.hump_db <= 1.0 and cost["rms_deg"] < 0.1 * narrow.rms_deg and cost["hump_db"] > 3
+    assert "the hump limit costs noise here" in narrow.table() and "compare at a higher frequency" in narrow.table()
+    # and when nothing is flat enough, the error says the same
+    with pytest.raises(PLLError, match="still has a hump of .* compare at a higher frequency"):
+        optimise_loop_filter(off, max_hump_db=0.01)
+
+
+def test_optimiser_limits_and_choices():
+    from hetsim import PLLError, optimise_loop_filter
+    c = synth(noise=True)
+    free = optimise_loop_filter(c)                                # no spur limit: as wide as the comparison frequency allows
+    assert free.bw == pytest.approx(10e3) and free.limits["bw_max"] == pytest.approx(10e3)
+    held = optimise_loop_filter(c, max_spur_dbc=-80)
+    assert held.bw < free.bw and held.spur_dbc <= -80 and held.rms_deg > free.rms_deg
+    loose = optimise_loop_filter(c, max_spur_dbc=-80, max_peaking_db=3.0, noise_slack=0.3)
+    assert loose.lock_time < held.lock_time and loose.phase_margin < held.phase_margin    # allowed to ring: it settles sooner
+    order2 = optimise_loop_filter(c, order=2, apply=True)
+    assert c["lf"].order == 2 and c["lf"].bw == pytest.approx(order2.bw)
+    with pytest.raises(PLLError, match="within the limits"):
+        optimise_loop_filter(c, max_spur_dbc=-250)
+    with pytest.raises(PLLError, match="no phase-locked loop"):
+        optimise_loop_filter(c, "nothing")
+    # with no noise anywhere there is nothing to weigh: the widest loop is the quickest
+    quiet = optimise_loop_filter(synth(noise=False, pd=PhaseDetector(icp_ma=1)))
+    assert quiet.bw == pytest.approx(10e3) and quiet.rms_deg == 0
+
+
+def test_optimiser_from_the_command_line_and_the_viewers(capsys):
+    from hetsim.cli import main
+    from hetsim.viewer import ViewerModel
+    from hetsim.viewer.analysis import analyse
+    assert main(["pll", str(EXAMPLES / "pll_offset_loop.yaml"), "--optimise", "--max-spur", "-110", "--from", "1.03GHz"]) == 0
+    out = capsys.readouterr().out
+    assert "loop filter for vco: order 3" in out and "reference spur below -110 dBc" in out and "chosen" in out
+    m = ViewerModel.from_file(EXAMPLES / "pll_divider_loop.yaml")
+    r = analyse(m, {"kind": "pll_opt", "vco": "vco", "max_peaking": "2"})
+    assert "peaking up to 2 dB" in r["text"] and [c["id"] for c in r["charts"]] == ["rms", "hump", "spur"]
+    assert r["charts"][0]["x_log"] and min(r["charts"][0]["series"][0]["y"]) < 0.14
+    assert "within the limits" in analyse(m, {"kind": "pll_opt", "max_spur": "-250"})["error"]
+    flat = analyse(m, {"kind": "pll_opt", "max_hump": "1", "max_spur": "-115"})
+    assert "noise hump up to 1 dB" in flat["text"] and "phase margin 75°" in flat["text"]
+    assert main(["pll", str(EXAMPLES / "pll_offset_loop.yaml"), "--optimise", "--max-hump", "1"]) == 0
+    assert "loop bandwidth 5 MHz, phase margin 85°" in capsys.readouterr().out
+    assert main(["pll", str(EXAMPLES / "pll_divider_loop.yaml"), "--optimise", "--max-hump", "1", "--max-spur", "-115",
+                 "--noise-slack", "0.05", "--from", "1.03GHz"]) == 0
+    assert "loop bandwidth 161 kHz, phase margin 70°" in capsys.readouterr().out

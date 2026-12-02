@@ -18,7 +18,7 @@ from .blocks import (ADC, REGISTRY, SPUR_PRESETS, VCO, Amplifier, Attenuator, Bl
 from .budget import Budget, BudgetSweep, Stage, budget_sweep, compare_budgets, receiver_budget
 from .circuit import Circuit, Result, Settings
 from .netlist import from_dict, load, save, to_dict
-from .pll import PLL, PLLError, Transient
+from .pll import PLL, LoopChoice, PLLError, Transient, optimise_loop_filter
 from .smallsignal import (Interface, MatchSweep, MismatchReport, NoiseFigure, NoiseSweep, PortMatch, match_sweep,
                           mismatch_report, noise_figure, noise_sweep, port_match)
 from .spectrum import Spectrum, Tone, vec, vec_label

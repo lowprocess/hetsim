@@ -209,14 +209,27 @@ class AnalysisDialog(QDialog):
         self.vco.setToolTip("The loop to analyse, by its VCO")
         self.start = QLineEdit()
         self.start.setPlaceholderText("lock transient starts from, e.g. 100MHz (empty: free-running, or one divider step away)")
-        form.addRow("PLL", _row(self.vco, self.start))
+        self.max_peak = QLineEdit("1.5")
+        self.max_peak.setMaximumWidth(48)
+        self.max_peak.setToolTip("Optimise: how far the loop's response may rise at its corner, dB")
+        self.max_spur = QLineEdit()
+        self.max_spur.setMaximumWidth(60)
+        self.max_spur.setPlaceholderText("any")
+        self.max_spur.setToolTip("Optimise: keep the worst spur below this, dBc")
+        self.max_hump = QLineEdit()
+        self.max_hump.setMaximumWidth(48)
+        self.max_hump.setPlaceholderText("any")
+        self.max_hump.setToolTip("Optimise: how far the phase noise may climb back up with offset, dB. "
+                                 "A small figure asks for a profile that falls away flat")
+        form.addRow("PLL", _row(self.vco, self.start, self.max_peak, QLabel("dB peaking"), self.max_spur, QLabel("dBc spur"),
+                                self.max_hump, QLabel("dB hump")))
         n = len(self.opts["tolerances"])
         form.addRow("Tolerances", _row(QLabel(f"{n} in the netlist; runs"), self.runs, self.specs))
         buttons = QHBoxLayout()
         for text, fn in (("Noise figure", self.run_noise), ("VSWR at every wire", self.run_wires),
                          ("VSWR sweep", self.run_match), ("Receiver budget", self.run_budget),
                          ("Vary parameter", self.run_vary), ("Monte Carlo", self.run_tolerance),
-                         ("PLL loop", self.run_pll)):
+                         ("PLL loop", self.run_pll), ("Optimise loop filter", self.run_pll_opt)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             buttons.addWidget(b)
@@ -303,6 +316,11 @@ class AnalysisDialog(QDialog):
 
     def run_pll(self):
         self._run("pll", vco=self.vco.currentText(), start=self.start.text().strip())
+
+    def run_pll_opt(self):
+        self._run("pll_opt", vco=self.vco.currentText(), start=self.start.text().strip(),
+                  max_peaking=self.max_peak.text().strip(), max_spur=self.max_spur.text().strip(),
+                  max_hump=self.max_hump.text().strip())
 
     def run_tolerance(self):
         specs = [s.strip() for s in self.specs.text().split(",") if s.strip()]

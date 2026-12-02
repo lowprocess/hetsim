@@ -466,7 +466,10 @@ the same.
 frequency: frequency, tuning voltage and phase error against time, with `lock_time(tol)` and
 `cycle_slips`. It is a behavioural, phase-domain model. The detector's output is averaged over each
 time step and the loop filter is solved exactly, so pull-in, cycle slipping, overshoot and settling
-are there, and the ripple inside one reference cycle isn't. For small steps it matches the linear
+are there, and the ripple inside one reference cycle isn't. A phase-frequency detector has no memory
+of whole cycles: its error stays within one cycle either way and starts again from zero at each slip,
+so its output always has the sign of the frequency error and the loop is steered in from any distance
+without overshooting for it; `cycle_slips` counts the wraps. For small steps it matches the linear
 closed loop's step response within 0.2 % of the step (1.2 % with an order-1 filter). A mixer-type detector fails to pull in from far away, as
 a real one does.
 
@@ -544,40 +547,110 @@ reference. A VCO mixed with a 1 GHz oscillator, with the difference divided by 5
   VCO's range is taken, or the nearest to `f0` with a warning if more than one is. When the VCO sits
   below the offset oscillator, the summary says that the detector's sense is reversed.
 
+**Choosing the loop filter.** `pll.peaking` is how far the loop's two responses rise above one at its
+corner, in dB: the closed loop's rise lifts the reference's and detector's noise there, and the error
+response's rise lifts the VCO's. Together they are the bump in the phase noise at the loop bandwidth
+and the overshoot in the lock transient, and more phase margin lowers both: the larger of the two is
+about 3.3 dB at 45°, 2.7 dB at 50°, 1.9 dB at 60° and 1.2 dB at 70°.
+
+`pll.noise_hump` is what that looks like in the output: how far the phase noise climbs back up as the
+offset grows, in dB, and 0 for a profile that only falls. Peaking is one cause. The larger one is a loop
+too narrow to hold its VCO down to the loop's own floor, which leaves the VCO's noise standing above
+that floor at the corner whatever the margin.
+
+`optimise_loop_filter(circuit, vco)` chooses the bandwidth and phase margin for a loop:
+
+```
+python -m hetsim pll examples/pll_offset_loop.yaml --optimise --max-hump 1 --from 1.03GHz
+```
+
+- Every bandwidth up to a tenth of the comparison frequency is tried with each phase margin from
+  45° to 85°, as a filter designed for the loop, at the order of the filter that is there.
+- A candidate must lock and keep its peaking within `max_peaking_db` (1.5 dB unless told otherwise).
+  When they are given, it must keep its worst spur below `max_spur_dbc` and its noise hump within
+  `max_hump_db`: that last is the one to set for a profile that falls away flat.
+- The least rms phase error wins. Candidates within 3 % of it (`noise_slack`) are timed locking
+  from `start`, and the quickest is chosen.
+- The table shows the loop before and after, the best at each margin, which limit ruled the others
+  out, and the line to put in the netlist. Both viewers have it as **Optimise loop filter** beside
+  **PLL loop**, with charts of rms phase error, noise hump and worst spur against bandwidth.
+
+Without a spur limit it takes all the bandwidth the comparison frequency allows whenever the loop is
+cleaner than the VCO, and the reference spur rises with it, so give `max_spur_dbc` when spurs
+matter. Flat noise and a quick final settle pull against each other: more margin flattens the corner
+and lowers the overshoot, and its slower zero lengthens the tail. `max_peaking_db`, `max_hump_db` and
+`noise_slack` (`--max-peaking`, `--max-hump`, `--noise-slack`) set where that trade lands.
+
+A flat profile needs a loop wide enough to reach the offset where the VCO's own noise has fallen to
+the loop's floor, and the bandwidth may be no more than a tenth of the comparison frequency. When that
+is too little, the only flat answer left is a narrow loop that follows the VCO's skirt, at many times
+the noise; the table then says what the hump limit cost and to compare at a higher frequency, and
+when nothing qualifies the error says the same. The loop model is continuous: at the tenth, a real
+detector's sampling takes about 18° off the phase margin (180° × bandwidth / comparison frequency),
+one more reason for margin to spare in a loop that wide.
+
 **Divider or mixer in the feedback path.** `examples/pll_divider_vs_mixer.py` builds 1.05 GHz both ways,
-from the same 10 MHz reference, detector, VCO and 200 kHz loop: divided by 105
-(`pll_divider_loop.yaml`), and mixed with a clean 1 GHz oscillator with the 50 MHz difference divided
-by 5 (`pll_offset_loop.yaml`).
+from the same 10 MHz reference, detector and VCO: divided by 105 and compared at 10 MHz
+(`pll_divider_loop.yaml`), and mixed with a clean 1 GHz oscillator, the 50 MHz difference compared
+as it is with the reference times 5 (`pll_offset_loop.yaml`). With one loop filter specification for
+both, 200 kHz and 50°:
 
 | | Divider loop | Offset (mixer) loop |
 |---|---|---|
-| Feedback | `LO/105` | `LO/5 - OFS/5` |
-| Reference and detector noise at the output | × 105, +40.4 dB | × 5, +14.0 dB |
-| Phase noise at 1 kHz / 10 kHz / 100 kHz | −104.2 / −111.5 / −110.0 dBc/Hz | −114.9 / −129.7 / −117.1 dBc/Hz |
+| Feedback | `LO/105` | `LO - OFS` |
+| Comparison frequency | 10 MHz | 50 MHz |
+| Reference noise at the output | × 105, +40.4 dB | × 5, +14.0 dB |
+| Detector noise at the output | × 105: −114.5 dBc/Hz | as it is: −148.0 dBc/Hz |
+| Phase noise at 1 kHz / 10 kHz / 100 kHz | −104.2 / −111.5 / −110.0 dBc/Hz | −114.9 / −130.0 / −117.1 dBc/Hz |
 | rms phase, 100 Hz to 10 MHz | 0.151° (401 fs) | 0.074° (196 fs) |
-| Reference spur at 10 MHz | −121.2 dBc | −147.7 dBc |
-| Loop filter gain for the same bandwidth | 1 | 1/21, −26.4 dB |
+| Reference spur | −121.2 dBc at 10 MHz | −203.5 dBc at 50 MHz |
+| Loop filter gain for the same bandwidth | 1 | 1/105, −40.4 dB |
 | Other spurs | none | the offset oscillator, at −100 dBc with a 40 dB buffer and −60 dBc without |
 | Lock points | one | two, 950 MHz and 1.05 GHz; the VCO's range chooses |
-| Locking from 20 MHz away | 190 kHz at the detector: no cycle slips, 12 µs | 4 MHz at the detector: 20 cycle slips, 64 µs |
+| Locking from 20 MHz away | 190 kHz at the detector: no cycle slips, 12 µs | 20 MHz at the detector: 660 cycle slips, 76 µs |
 
-What the mixer buys is the low N: the loop multiplies the reference's and the detector's noise by 5
-instead of 105, and needs 26 dB less filter gain, which takes the reference spur down by the same.
-What it costs:
+What the mixer buys is the low N: nothing divides the VCO, so the loop multiplies the reference's
+noise by 5 instead of 105 and the detector's not at all, and needs 40 dB less filter gain, which takes
+the reference spur down with it. What it costs:
 
 - **A second oscillator, whose noise goes to the output as it is.** The offset loop is 18 dB quieter
   at 10 kHz here because its 1 GHz oscillator is that good. With one 20 dB noisier the loop's rms
   phase error is 0.33°, twice the divider loop's.
 - **A new spur.** The offset oscillator leaks back through the mixer and the splitter to the output.
 - **More than one lock point**, and a detector whose sense reverses on the other side.
-- **Harder acquisition.** The same frequency error is 21 times larger at the detector, so the loop
-  slips cycles where the divider loop pulls straight in. A real one also loses the signal once the
-  difference leaves the IF filter, which the transient doesn't model; such loops are usually steered
-  close first.
+- **Harder acquisition.** The frequency error reaches the detector undivided, a hundred times the
+  loop bandwidth here, so the loop slips cycles all the way in where the divider loop pulls straight
+  in. A real one also loses the signal once the difference leaves the IF filter, which the transient
+  doesn't model; such loops are usually steered close first.
 - **A filter that isn't interchangeable.** The divider loop's order-2 filter, as components, gives
-  the offset loop 1.47 MHz of bandwidth and 18° of margin.
+  the offset loop 3.4 MHz of bandwidth and 8° of margin.
 
-![Left: phase noise of both loops, the offset loop up to 18 dB lower between 1 kHz and 100 kHz. Middle: the offset loop's noise by contribution, set by the offset oscillator below 5 kHz and by the VCO above. Right: frequency against time while locking from 20 MHz away, the divider loop settling in 12 microseconds and the offset loop slewing through 20 cycle slips for 64.](examples/pll_divider_vs_mixer.png)
+One specification doesn't suit both, and the offset loop shows it: a hump of VCO noise at its corner,
+14 dB above its own floor, and a lock that slips 660 cycles on the way in. The netlists carry a
+filter chosen for each by the optimiser, with the noise hump held to 1 dB (and the divider loop's
+reference spur to −115 dBc):
+
+| | Filter | Closed-loop peaking | Noise hump | Noise at 300 kHz | rms phase | Reference spur | Lock from 20 MHz away |
+|---|---|---|---|---|---|---|---|
+| Divider loop, 200 kHz, 50° | as above | 2.6 dB | 2.2 dB | −113.7 dBc/Hz | 0.151° | −121.2 dBc | 12 µs, 5.5 MHz overshoot |
+| Divider loop, its own | 160 kHz, 70° | 1.1 dB | 0.8 dB | −116.8 dBc/Hz | 0.130° | −115.3 dBc | 39 µs, 2.4 MHz overshoot |
+| Offset loop, 200 kHz, 50° | as above | 2.6 dB | 13.8 dB | −119.8 dBc/Hz | 0.074° | −203.5 dBc | 76 µs, 660 cycle slips |
+| Offset loop, its own | 5 MHz, 85° | 0.3 dB | 0.7 dB | −142.2 dBc/Hz | 0.036° | −110.1 dBc | 4.8 µs, 0.7 MHz overshoot |
+
+- **The offset loop wanted bandwidth, and a comparison frequency that allows it.** Its floor is
+  near −143 dBc/Hz, which the VCO's own noise doesn't reach until about 3 MHz out, so only a loop
+  wider than that is flat. Comparing at 50 MHz allows 5 MHz, and 85° of margin leaves it next to no
+  peaking: the noise is −142.8 dBc/Hz at 100 kHz and −142.2 at 1 MHz, then falls. The lock is sixteen
+  times quicker with no slips. The price is the reference spur, up to −110 dBc. Comparing at 10 MHz,
+  with the difference divided by 5, allows 1 MHz at most and leaves a hump of 5 dB at best.
+- **The divider loop's hump was peaking.** Its floor is the reference and the detector times 105,
+  which no filter moves, and it meets the VCO near 100 kHz, inside the loop already. 70° of margin
+  in place of 50° takes the hump from 2.2 to 0.8 dB and the overshoot from 5.5 to 2.4 MHz. The
+  slower zero that comes with the margin lengthens the tail: 39 µs to settle within 1 ppm, where the
+  peakier loop took 12. The quietest flat choice, 128 kHz at 75°, takes 66 µs for 3 % less phase
+  error; `noise_slack=0.05` (`--noise-slack 0.05`) is what prefers the quicker one.
+
+![Left: phase noise of both loops with one filter for both, dashed, and with a filter for each, solid. With its own filter the offset loop falls to -143 dBc/Hz by 100 kHz and stays within 1 dB of that to 2 MHz, where the same filter for both left a 14 dB hump peaking at -116 dBc/Hz near 150 kHz; the divider loop's 2 dB bump at 150 kHz flattens to a plateau near -110 dBc/Hz. Middle: the offset loop's noise by contribution with its own filter: the offset oscillator below 5 kHz, then the reference times 5, with the VCO and the detector 2 dB below it out to the loop's corner. Right: frequency against time while locking from 20 MHz away. With the same filter the offset loop is pulled in steadily through 660 cycle slips for 76 microseconds; with its own it settles in 5. The divider loop settles in 12 with 5.5 MHz of overshoot before, and in 39 with 2.4 MHz after.](examples/pll_divider_vs_mixer.png)
 
 **Without a loop.** A `vco` with nothing behind `tune` is an oscillator at `f0`. A `multiplier` or a
 `comb` with a bandpass makes a fixed LO from a clean reference (`examples/comb_multiplier_lo.yaml`),
@@ -990,7 +1063,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 ## Tests
 
-`pytest tests` runs 479 checks. They compare against hand-calculated values:
+`pytest tests` runs 486 checks. They compare against hand-calculated values:
 mixer products, isolation, spur scaling, IM3/IM2 and harmonics, P1dB, filter
 edges and phase, reverse leakage, image rejection and netlist round trip. They
 also check that the TD and tone solvers agree, and that same-bin products add

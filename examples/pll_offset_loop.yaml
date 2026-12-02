@@ -1,7 +1,11 @@
 # The same 1.05 GHz from the same reference, detector and VCO as pll_divider_loop.yaml, but with a mixer
-# in the feedback path: the VCO is mixed with a clean fixed 1 GHz oscillator, and only the 50 MHz difference
-# is divided, by 5. The loop then multiplies the reference's and the detector's noise by 5 instead of 105.
+# in the feedback path: the VCO is mixed with a clean fixed 1 GHz oscillator, and the 50 MHz difference goes
+# to the detector as it is, against the reference times 5. The loop then multiplies the reference's noise
+# by 5 instead of 105, and the detector's not at all.
+# Comparing at 50 MHz, not 10, is what lets the loop be wide: up to 5 MHz, past the 2 MHz or so where the
+# VCO's own noise falls to the loop's floor, so the noise falls away flat with no hump at the corner.
 #   python -m hetsim pll examples/pll_offset_loop.yaml --noise
+#   python -m hetsim pll examples/pll_offset_loop.yaml --optimise --max-hump 1 --from 1.03GHz
 #   python -m hetsim run examples/pll_offset_loop.yaml -p split.a --min-dbm -150 --ref LO   # see how little of OFS leaks out
 #   python examples/pll_divider_vs_mixer.py
 name: offset loop, 1.05 GHz
@@ -15,7 +19,10 @@ blocks:
     tones:
       - {name: OFS, freq: 1GHz, power: 7, phase_noise: [[100Hz, -85], [1kHz, -115], [10kHz, -138], [100kHz, -152], [1MHz, -160], [10MHz, -162]]}
   pfd:   {type: phase_detector, mode: pfd, icp_ma: 1, leakage_na: 5, noise_floor_dbc_hz: -225}
-  lf:    {type: loop_filter, order: 3, bw: 200kHz, phase_margin_deg: 50}
+  x5:    {type: multiplier, n: 5, conversion_loss_db: 0}        # the reference at 50 MHz, to meet the difference
+  # chosen by `--optimise --max-hump 1`: with so little noise inside the loop it wants all the bandwidth it
+  # can have, and 85 degrees of margin leaves it next to no peaking to put a hump back at the corner
+  lf:    {type: loop_filter, order: 3, bw: 5MHz, phase_margin_deg: 85}
   vco:
     type: vco
     name: LO
@@ -29,10 +36,10 @@ blocks:
   buf:   {type: amplifier, gain_db: 0, reverse_isolation_db: 40}    # keeps the offset oscillator out of the output
   mix:   {type: mixer, conversion_loss_db: 7, lo_rf_isolation_db: 35, lo_if_isolation_db: 30, rf_if_isolation_db: 25}
   iff:   {type: filter, response: lowpass, family: butter, order: 5, fc: 150MHz}   # the difference, not the sum
-  ndiv:  {type: divider, n: 5}                    # 50 MHz / 5 = 10 MHz
   out:   {type: load}
 wires:
-  - [ref.out, pfd.ref]
+  - [ref.out, x5.in]
+  - [x5.out, pfd.ref]
   - [pfd.out, lf.in]
   - [lf.out, vco.tune]
   - [vco.out, split.sum]
@@ -41,11 +48,11 @@ wires:
   - [buf.out, mix.rf]
   - [offset.out, mix.lo]
   - [mix.if, iff.in]
-  - [iff.out, ndiv.in]
-  - [ndiv.out, pfd.fb]
+  - [iff.out, pfd.fb]
 # the feedback path is drawn right to left under the loop (flip: true)
 layout:
-  ref:   {x: 0, y: 0}
+  ref:   {x: -150, y: 0}
+  x5:    {x: 0, y: 0}
   pfd:   {x: 150, y: 0}
   lf:    {x: 300, y: 0}
   vco:   {x: 450, y: 0}
@@ -54,5 +61,4 @@ layout:
   buf:   {x: 600, y: 130, flip: true}
   mix:   {x: 450, y: 130, flip: true}
   iff:   {x: 300, y: 130, flip: true}
-  ndiv:  {x: 150, y: 130, flip: true}
   offset: {x: 450, y: 260}
