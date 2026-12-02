@@ -418,8 +418,8 @@ print(pll.transient(start="98.7MHz").lock_time())
 |---|---|
 | `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
 | `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one |
-| `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one |
-| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus` |
+| `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one. `pole_ratio` (0.3) spaces a designed filter's extra poles, and `resistor_noise: false` leaves its resistors' thermal noise out |
+| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N |
 | `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
 | `comb` | Every harmonic up to `max_harmonic`: `power_dbm`, `slope_db` per line, and `pulse_width_ps` for a sin(x)/x envelope. Follow it with a bandpass to pick a line |
 
@@ -439,11 +439,41 @@ receiver's products still read `LO - RF`.
 **Loop dynamics** come from the linear model L(s) = Kd · H(s) · 2π·Kvco / (N·s), with Kd the
 detector gain and H the loop filter: `pll.bandwidth` (where |L| = 1), `pll.phase_margin`,
 `pll.open_loop(f)`, `pll.closed_loop(f)` and `pll.error(f)`. A filter given by `bw` and
-`phase_margin_deg` is designed for the loop it sits in, with the phase peak at the crossover, and
-follows when the divide ratio, pump current or `kvco` changes. For orders 1 and 2 the summary lists
-the passive network that realises it. A filter given by components keeps its values, so its
-bandwidth and margin move with the loop gain, as a real one's do. A margin under 30° and a
-bandwidth over a tenth of the comparison frequency each raise a warning.
+`phase_margin_deg` is designed for the loop it sits in and follows when the divide ratio, pump
+current or `kvco` changes. A filter given by components keeps its values, so its bandwidth and
+margin move with the loop gain, as a real one's do. A margin under 30° and a bandwidth over a tenth
+of the comparison frequency each raise a warning.
+
+**A charge pump samples.** A phase-frequency detector puts out one pulse per comparison cycle, so
+the loop sees its own gain again at every multiple of the comparison frequency f_pd. With a `pfd`
+detector the loop gain is λ(f) = Σ L(f + m·f_pd) over every m, in closed form, and the bandwidth,
+margin, peaking, noise and spurs all come from it (`pll.sampled`; `pll.open_loop(f, sampled=False)`
+is L alone). A `mixer` detector is on all the time and keeps the continuous loop.
+
+- The images take phase away from a wide loop. A designed filter allows for that: it is built so
+  that the sampled loop has the bandwidth and margin asked for. A loop at a hundredth of f_pd is as
+  it would be without sampling, and one at a tenth needs a filter a few degrees more generous.
+- Some margins can't be had. At a tenth of f_pd about 70° is the most there is, and at a twentieth
+  about 80°. A filter asked for more is left as designed, with a warning that says what it comes to
+  (`pll.out_of_reach`).
+- Past roughly a quarter of f_pd there is no stable loop. Its gain is still above one at f_pd / 2,
+  and it is reported as not locked.
+- The reference and the detector's noise go through L / (1 + λ), the VCO's through 1 − L / (1 + λ),
+  and a line the detector itself makes, such as the pump's ripple or a fractional-N pattern, is left
+  as 1 / (1 + λ) of itself: untouched at f_pd and its harmonics (`pll.line_gain(f)`).
+
+**The filter as components.** A designed filter of any order lists the passive network that
+realises it behind its charge pump: C1 across the pump, R2 and C2 in series beside it, then R3–C3
+and R4–C4 (`lf.components()`). For order 3 it is the solution with the largest C3, and for order 4
+the largest C4, since the VCO's own input capacitance is added to the last one. The extra poles are
+spaced by `pole_ratio`, 0.3 unless told otherwise. Resistors and capacitors can't put two poles in
+the same place, so at `pole_ratio: 1` there is no network and the summary says so. A capacitor
+under 1 pF raises a warning: that is less than the board's own, so use a lower order, more pump
+current or a narrower loop.
+
+Poles close together cost noise. At `pole_ratio: 0.6` the fractional-N example's fourth-order filter
+needs 12 kΩ in its last section where 0.3 needs 615 Ω, and that resistor alone takes the loop's rms
+phase error from 0.17° to 0.29°.
 
 **Reference spurs** are not a separate estimate: the detector puts its ripple on the tuning line as
 a wave like any other (the charge pump's leakage pulses at the comparison frequency and its
@@ -454,8 +484,16 @@ ripple itself.
 
 **Phase noise.** In a locked loop the VCO's tone carries the loop's phase noise: the reference's
 profile raised by 20·log(f_vco / f_ref) and the detector's floor raised by 10·log(f_pd) + 20·log(N),
-both through the loop's lowpass, plus the VCO's own profile through its highpass. `pll.noise` holds
-each contribution, `pll.integrated_noise()` the rms phase error and jitter. Everything downstream
+both through the loop's lowpass, plus the VCO's own profile through its highpass. Two more join them:
+
+- `filter`, the loop filter's resistors. Their thermal noise at the tuning pin is 4kT·Re(Z), with Z
+  the network's impedance seen from the VCO, and the VCO turns it into phase, less what the loop
+  takes back. It peaks near the loop's corner. More pump current means smaller resistors for the
+  same loop, 3 dB less noise for each doubling.
+- `divider`, each divider's `floor_dbc_hz`, taken to the detector through whatever divides after it
+  and multiplied by N like the detector's own floor.
+
+`pll.noise` holds each contribution, `pll.integrated_noise()` the rms phase error and jitter. Everything downstream
 uses it as it would a source's profile: the RBW trace, `phase_noise_skirts()`, reciprocal mixing
 and the time-domain solver. Profiles are carried past their ends on their end slopes inside the
 loop, so the VCO's unlisted close-in noise is what the loop removes rather than a step in the result.
@@ -477,12 +515,15 @@ With the same 5 kHz bandwidth and 50° margin, from `examples/pll_example.py`:
 
 | Loop filter order | Spur at 100 kHz | At 200 kHz | Lock, 98.7 → 110.7 MHz |
 |---|---|---|---|
-| 1 | −65.5 dBc | −71.5 dBc | 969 µs |
-| 2 | −80.4 dBc | −92.4 dBc | 471 µs |
-| 3 | −85.5 dBc | −103.0 dBc | 615 µs |
-| 4 | −87.0 dBc | −109.3 dBc | 633 µs |
+| 1 | −65.4 dBc | −71.4 dBc | 888 µs |
+| 2 | −80.4 dBc | −92.4 dBc | 486 µs |
+| 3 | −83.6 dBc | −100.5 dBc | 525 µs |
+| 4 | −83.4 dBc | −101.9 dBc | 594 µs |
 
-![Left: the frequency error overshooting by 3 MHz and settling within 1 ppm after 0.6 ms. Middle: open-loop gain crossing 0 dB at 5 kHz, and the closed loop peaking 3 dB just below it. Right: phase noise, with the detector's and reference's contributions flat in the loop and the VCO's own taking over above 5 kHz.](examples/pll_loop.png)
+The fourth pole sits above the third (`pole_ratio` 0.3), past the first spur, so it helps the higher
+harmonics and not the first.
+
+![Left: the frequency error overshooting by 3 MHz and settling within 1 ppm after 0.5 ms. Middle: open-loop gain crossing 0 dB at 5 kHz and levelling off towards half the comparison frequency, and the closed loop peaking 3 dB just below the crossing. Right: phase noise by contribution: the VCO's own sets the total from 200 Hz up, peaking at -84 dBc/Hz near 3 kHz, with the loop filter's resistors 10 dB under it and the detector 20 dB under.](examples/pll_loop.png)
 
 ```
 python -m hetsim pll examples/pll_synthesiser.yaml --noise                 # lock, margin, spurs, phase noise, lock time
@@ -522,13 +563,13 @@ For 48.2517 × 50 MHz with a 100 kHz loop, from `examples/pll_example.py`:
 
 | Modulator | Pump | Worst fractional spur | Reference spur | Noise at 1 MHz | rms phase |
 |---|---|---|---|---|---|
-| none (ideal fraction) | ideal | none | none | −131.6 dBc/Hz | 0.16° |
-| accumulator | ideal | −23.0 dBc at 340 kHz | none | −121.8 | 0.61° |
-| MASH 1-1 | ideal | −65.9 dBc at 172.5 kHz | none | −120.0 | 0.24° |
-| MASH 1-1-1 | ideal | −92.0 dBc at 645 kHz | none | −131.0 | 0.16° |
-| MASH 1-1-1 | 5 % mismatch, 1.5 ns on | −55.8 dBc at 32.5 kHz | −168.6 dBc | −126.6 | 0.36° |
-| MASH 1-1-1 | ...and a 150 µA offset current | −92.0 dBc at 645 kHz | −132.2 dBc | −131.0 | 0.16° |
-| MASH 1-1-1 | 100 ps dead zone | −35.8 dBc at 117.5 kHz | none | −111.2 | 1.99° |
+| none (ideal fraction) | ideal | none | none | −131.2 dBc/Hz | 0.17° |
+| accumulator | ideal | −23.7 dBc at 340 kHz | none | −121.7 | 0.61° |
+| MASH 1-1 | ideal | −66.2 dBc at 172.5 kHz | none | −119.9 | 0.24° |
+| MASH 1-1-1 | ideal | −92.6 dBc at 645 kHz | none | −130.5 | 0.17° |
+| MASH 1-1-1 | 5 % mismatch, 1.5 ns on | −55.8 dBc at 32.5 kHz | −159.9 dBc | −126.4 | 0.36° |
+| MASH 1-1-1 | ...and a 150 µA offset current | −92.6 dBc at 645 kHz | −123.5 dBc | −130.5 | 0.17° |
+| MASH 1-1-1 | 100 ps dead zone | −35.8 dBc at 117.5 kHz | none | −111.1 | 1.93° |
 
 The offset-current row is the usual cure, and the model shows why it works: a steady current on the
 tuning line (`leakage_na`) moves the standing offset until the whole pattern lies on one pump, clear
@@ -551,7 +592,8 @@ reference. A VCO mixed with a 1 GHz oscillator, with the difference divided by 5
 corner, in dB: the closed loop's rise lifts the reference's and detector's noise there, and the error
 response's rise lifts the VCO's. Together they are the bump in the phase noise at the loop bandwidth
 and the overshoot in the lock transient, and more phase margin lowers both: the larger of the two is
-about 3.3 dB at 45°, 2.7 dB at 50°, 1.9 dB at 60° and 1.2 dB at 70°.
+about 3.2 dB at 45°, 2.7 dB at 50°, 1.8 dB at 60° and 1.1 dB at 70° for a loop at a twentieth of its
+comparison frequency.
 
 `pll.noise_hump` is what that looks like in the output: how far the phase noise climbs back up as the
 offset grows, in dB, and 0 for a profile that only falls. Peaking is one cause. The larger one is a loop
@@ -566,13 +608,14 @@ python -m hetsim pll examples/pll_offset_loop.yaml --optimise --max-hump 1 --fro
 
 - Every bandwidth up to a tenth of the comparison frequency is tried with each phase margin from
   45° to 85°, as a filter designed for the loop, at the order of the filter that is there.
-- A candidate must lock and keep its peaking within `max_peaking_db` (1.5 dB unless told otherwise).
+- A candidate must lock, have the margin it was asked for (a wide loop behind a sampling detector
+  can't have the larger ones), and keep its peaking within `max_peaking_db` (1.5 dB unless told otherwise).
   When they are given, it must keep its worst spur below `max_spur_dbc` and its noise hump within
   `max_hump_db`: that last is the one to set for a profile that falls away flat.
 - The least rms phase error wins. Candidates within 3 % of it (`noise_slack`) are timed locking
   from `start`, and the quickest is chosen.
 - The table shows the loop before and after, the best at each margin, which limit ruled the others
-  out, and the line to put in the netlist. Both viewers have it as **Optimise loop filter** beside
+  out, how wide a loop each margin allows, and the line to put in the netlist. Both viewers have it as **Optimise loop filter** beside
   **PLL loop**, with charts of rms phase error, noise hump and worst spur against bandwidth.
 
 Without a spur limit it takes all the bandwidth the comparison frequency allows whenever the loop is
@@ -585,12 +628,10 @@ A flat profile needs a loop wide enough to reach the offset where the VCO's own 
 the loop's floor, and the bandwidth may be no more than a tenth of the comparison frequency. When that
 is too little, the only flat answer left is a narrow loop that follows the VCO's skirt, at many times
 the noise; the table then says what the hump limit cost and to compare at a higher frequency, and
-when nothing qualifies the error says the same. The loop model is continuous: at the tenth, a real
-detector's sampling takes about 18° off the phase margin (180° × bandwidth / comparison frequency),
-one more reason for margin to spare in a loop that wide.
+when nothing qualifies the error says the same.
 
 **Divider or mixer in the feedback path.** `examples/pll_divider_vs_mixer.py` builds 1.05 GHz both ways,
-from the same 10 MHz reference, detector and VCO: divided by 105 and compared at 10 MHz
+from the same 10 MHz reference, detector (a 5 mA charge pump) and VCO: divided by 105 and compared at 10 MHz
 (`pll_divider_loop.yaml`), and mixed with a clean 1 GHz oscillator, the 50 MHz difference compared
 as it is with the reference times 5 (`pll_offset_loop.yaml`). With one loop filter specification for
 both, 200 kHz and 50°:
@@ -601,13 +642,13 @@ both, 200 kHz and 50°:
 | Comparison frequency | 10 MHz | 50 MHz |
 | Reference noise at the output | × 105, +40.4 dB | × 5, +14.0 dB |
 | Detector noise at the output | × 105: −114.5 dBc/Hz | as it is: −148.0 dBc/Hz |
-| Phase noise at 1 kHz / 10 kHz / 100 kHz | −104.2 / −111.5 / −110.0 dBc/Hz | −114.9 / −130.0 / −117.1 dBc/Hz |
-| rms phase, 100 Hz to 10 MHz | 0.151° (401 fs) | 0.074° (196 fs) |
-| Reference spur | −121.2 dBc at 10 MHz | −203.5 dBc at 50 MHz |
+| Phase noise at 1 kHz / 10 kHz / 100 kHz | −104.2 / −111.5 / −109.8 dBc/Hz | −114.9 / −130.0 / −117.1 dBc/Hz |
+| rms phase, 100 Hz to 10 MHz | 0.154° (407 fs) | 0.074° (195 fs) |
+| Reference spur | −132.6 dBc at 10 MHz | −214.7 dBc at 50 MHz |
 | Loop filter gain for the same bandwidth | 1 | 1/105, −40.4 dB |
 | Other spurs | none | the offset oscillator, at −100 dBc with a 40 dB buffer and −60 dBc without |
 | Lock points | one | two, 950 MHz and 1.05 GHz; the VCO's range chooses |
-| Locking from 20 MHz away | 190 kHz at the detector: no cycle slips, 12 µs | 20 MHz at the detector: 660 cycle slips, 76 µs |
+| Locking from 20 MHz away | 190 kHz at the detector: no cycle slips, 12 µs | 20 MHz at the detector: 659 cycle slips, 75 µs |
 
 What the mixer buys is the low N: nothing divides the VCO, so the loop multiplies the reference's
 noise by 5 instead of 105 and the detector's not at all, and needs 40 dB less filter gain, which takes
@@ -626,31 +667,38 @@ the reference spur down with it. What it costs:
   the offset loop 3.4 MHz of bandwidth and 8° of margin.
 
 One specification doesn't suit both, and the offset loop shows it: a hump of VCO noise at its corner,
-14 dB above its own floor, and a lock that slips 660 cycles on the way in. The netlists carry a
+14 dB above its own floor, and a lock that slips 659 cycles on the way in. The netlists carry a
 filter chosen for each by the optimiser, with the noise hump held to 1 dB (and the divider loop's
 reference spur to −115 dBc):
 
-| | Filter | Closed-loop peaking | Noise hump | Noise at 300 kHz | rms phase | Reference spur | Lock from 20 MHz away |
+| | Filter | Peaking | Noise hump | Noise at 300 kHz | rms phase | Reference spur | Lock from 20 MHz away |
 |---|---|---|---|---|---|---|---|
-| Divider loop, 200 kHz, 50° | as above | 2.6 dB | 2.2 dB | −113.7 dBc/Hz | 0.151° | −121.2 dBc | 12 µs, 5.5 MHz overshoot |
-| Divider loop, its own | 160 kHz, 70° | 1.1 dB | 0.8 dB | −116.8 dBc/Hz | 0.130° | −115.3 dBc | 39 µs, 2.4 MHz overshoot |
-| Offset loop, 200 kHz, 50° | as above | 2.6 dB | 13.8 dB | −119.8 dBc/Hz | 0.074° | −203.5 dBc | 76 µs, 660 cycle slips |
-| Offset loop, its own | 5 MHz, 85° | 0.3 dB | 0.7 dB | −142.2 dBc/Hz | 0.036° | −110.1 dBc | 4.8 µs, 0.7 MHz overshoot |
+| Divider loop, 200 kHz, 50° | as above | 2.7 dB | 2.3 dB | −113.5 dBc/Hz | 0.154° | −132.6 dBc | 12 µs, 5.5 MHz overshoot |
+| Divider loop, its own | 160 kHz, 70°, order 3 | 1.2 dB | 1.0 dB | −116.5 dBc/Hz | 0.133° | −126.7 dBc | 39 µs, 2.4 MHz overshoot |
+| Offset loop, 200 kHz, 50° | as above | 2.7 dB | 13.8 dB | −119.9 dBc/Hz | 0.074° | −214.7 dBc | 75 µs, 659 cycle slips |
+| Offset loop, its own | 5 MHz, 70°, order 2 | 0.7 dB | 0.3 dB | −142.7 dBc/Hz | 0.036° | −124.9 dBc | 5.7 µs, 0.6 MHz overshoot |
+
+As parts, the divider loop's filter is C1 69 pF, R2 1.07 kΩ, C2 5.3 nF, R3 2.78 kΩ, C3 26 pF, and the
+offset loop's C1 4.0 pF, R2 306 Ω, C2 2.9 nF.
 
 - **The offset loop wanted bandwidth, and a comparison frequency that allows it.** Its floor is
   near −143 dBc/Hz, which the VCO's own noise doesn't reach until about 3 MHz out, so only a loop
-  wider than that is flat. Comparing at 50 MHz allows 5 MHz, and 85° of margin leaves it next to no
-  peaking: the noise is −142.8 dBc/Hz at 100 kHz and −142.2 at 1 MHz, then falls. The lock is sixteen
-  times quicker with no slips. The price is the reference spur, up to −110 dBc. Comparing at 10 MHz,
-  with the difference divided by 5, allows 1 MHz at most and leaves a hump of 5 dB at best.
+  wider than that is flat. Comparing at 50 MHz allows 5 MHz. A loop that wide can have 70° of margin
+  and no more, because its detector samples; that is enough to leave the corner flat: −142.9 dBc/Hz
+  at 100 kHz and −142.8 at 1 MHz, then falling. The lock is thirteen times quicker with no slips.
+  The price is the reference spur, up from −215 to −125 dBc. It is an order-2 filter because a third
+  pole would sit far above the comparison frequency, on a capacitor under 1 pF.
 - **The divider loop's hump was peaking.** Its floor is the reference and the detector times 105,
   which no filter moves, and it meets the VCO near 100 kHz, inside the loop already. 70° of margin
-  in place of 50° takes the hump from 2.2 to 0.8 dB and the overshoot from 5.5 to 2.4 MHz. The
+  in place of 50° takes the hump from 2.3 to 1.0 dB and the overshoot from 5.5 to 2.4 MHz. The
   slower zero that comes with the margin lengthens the tail: 39 µs to settle within 1 ppm, where the
-  peakier loop took 12. The quietest flat choice, 128 kHz at 75°, takes 66 µs for 3 % less phase
+  peakier loop took 12. The quietest flat choice, 161 kHz at 75°, takes 53 µs for 2 % less phase
   error; `noise_slack=0.05` (`--noise-slack 0.05`) is what prefers the quicker one.
+- **The pump current is part of the filter.** With 1 mA the same loop needs resistors five times
+  larger, 5.3 kΩ and 13.9 kΩ, and their noise takes the divider loop's hump from 1.0 to 1.6 dB. Both
+  netlists use 5 mA.
 
-![Left: phase noise of both loops with one filter for both, dashed, and with a filter for each, solid. With its own filter the offset loop falls to -143 dBc/Hz by 100 kHz and stays within 1 dB of that to 2 MHz, where the same filter for both left a 14 dB hump peaking at -116 dBc/Hz near 150 kHz; the divider loop's 2 dB bump at 150 kHz flattens to a plateau near -110 dBc/Hz. Middle: the offset loop's noise by contribution with its own filter: the offset oscillator below 5 kHz, then the reference times 5, with the VCO and the detector 2 dB below it out to the loop's corner. Right: frequency against time while locking from 20 MHz away. With the same filter the offset loop is pulled in steadily through 660 cycle slips for 76 microseconds; with its own it settles in 5. The divider loop settles in 12 with 5.5 MHz of overshoot before, and in 39 with 2.4 MHz after.](examples/pll_divider_vs_mixer.png)
+![Left: phase noise of both loops with one filter for both, dashed, and with a filter for each, solid. With its own filter the offset loop falls to -143 dBc/Hz by 100 kHz and stays within 1 dB of that to 2 MHz, where the same filter for both left a 14 dB hump peaking at -116 dBc/Hz near 150 kHz; the divider loop's 2 dB bump at 150 kHz flattens to a plateau near -110 dBc/Hz. Middle: the offset loop's noise by contribution with its own filter: the offset oscillator below 5 kHz, then the reference times 5, with the detector 2 dB below it and the VCO 4 dB below out to the loop's corner, and the loop filter's resistors 20 dB under those. Right: frequency against time while locking from 20 MHz away. With the same filter the offset loop is pulled in steadily through 659 cycle slips for 75 microseconds; with its own it settles in 6. The divider loop settles in 12 with 5.5 MHz of overshoot before, and in 39 with 2.4 MHz after.](examples/pll_divider_vs_mixer.png)
 
 **Without a loop.** A `vco` with nothing behind `tune` is an oscillator at `f0`. A `multiplier` or a
 `comb` with a bandpass makes a fixed LO from a clean reference (`examples/comb_multiplier_lo.yaml`),
@@ -658,9 +706,11 @@ and a `divider` makes a prescaled or half-rate LO. These three take the stronges
 their carrier, and they limit: other tones near it count as its phase modulation and scale with it,
 a pair of sidebands in full and a lone one by half on each side.
 
-**What isn't modelled:** the loop filter's resistor noise, the pump's voltage compliance, modulator
-dither and seeds (every accumulator starts at zero), and a fractional divider with another divider
-or a mixer between it and the detector. An unlocked loop's beat note isn't put on the spectrum; the
+**What isn't modelled:** the pump's voltage compliance, modulator dither and seeds (every
+accumulator starts at zero), a fractional divider with another divider or a mixer between it and the
+detector, and noise above half the comparison frequency folding back into the loop. The lock
+transient is averaged over comparison cycles, so it is smoother than a real one in a loop wider
+than a tenth of the comparison frequency. An unlocked loop's beat note isn't put on the spectrum; the
 transient shows it.
 
 ## Analysis in the viewers

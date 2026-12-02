@@ -112,19 +112,22 @@ def main():
     # So one filter specification doesn't suit both. Each loop with a filter chosen for it:
     print("\nA loop filter chosen for each loop (optimise_loop_filter: least phase noise, then quickest lock):")
     for name, c, limits in (("divider loop", loops()[0], dict(max_hump_db=1.0, max_spur_dbc=-115, noise_slack=0.05)),
-                            ("offset loop", loops()[1], dict(max_hump_db=1.0))):
+                            ("offset loop", loops()[1], dict(max_hump_db=1.0, order=2))):
         print("\n" + name + ", " + ", ".join(f"{k_} = {v}" for k_, v in limits.items()))
         print(optimise_loop_filter(c, start="1.03GHz", **limits).table())
 
     own_d, own_o = loops(same=False)                          # the netlists carry those choices, rounded
     qd, qo = own_d.pll("vco"), own_o.pll("vco")
+    print("\nAs passive networks, behind the 5 mA charge pump:")
+    for name, q in (("divider loop", qd), ("offset loop", qo)):
+        print(f"  {name:<14}" + q.filter_text.replace("\n", "\n" + " " * 20))
     ud, uo = qd.transient(start="1.03GHz", duration=300e-6), qo.transient(start="1.03GHz", duration=300e-6)
     print("\nBefore and after, each loop:")
     print(f"  {'':<28}{'filter':>16}{'peaking':>10}{'noise hump':>12}{'at 300 kHz':>16}{'rms phase':>11}{'spur':>12}"
           f"   lock, 20 MHz hop")
     for name, p, tr in (("divider loop, same filter", pd, td), ("divider loop, its own", qd, ud),
                         ("offset loop, same filter", po, to), ("offset loop, its own", qo, uo)):
-        print(f"  {name:<28}{fmt_freq(p.bandwidth, 3) + f', {p.phase_margin:.0f}°':>16}{p.peaking[0]:>7.1f} dB"
+        print(f"  {name:<28}{fmt_freq(p.bandwidth, 3) + f', {p.phase_margin:.0f}°':>16}{max(p.peaking):>7.1f} dB"
               f"{p.noise_hump:>9.1f} dB{p.phase_noise(3e5):>9.1f} dBc/Hz{p.integrated_noise()[0]:>10.3f}°"
               f"{p.spurs()[0][1]:>8.1f} dBc   {lock_text(tr)}, +{tr.overshoot / 1e6:.1f} MHz")
 
@@ -137,7 +140,7 @@ def plot(same, own, off):
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        from hetsim.plot import C1, C2, C3, INK, INK2, SURFACE, _ax
+        from hetsim.plot import C1, C2, INK, INK2, NOISE_COLOURS, SURFACE, _ax
     except ImportError:
         return
     from hetsim.pll import _extended
@@ -158,9 +161,11 @@ def plot(same, own, off):
     ax.set_title("1.05 GHz both ways: one filter for both, and a filter for each", fontsize=10, color=INK, loc="left")
 
     ax = _ax(axes[1])
-    names = {"reference": "reference x 5", "detector": "detector, as it is", "offset": "offset oscillator, as it is", "vco": "VCO"}
-    for (k, y), col in zip(((k, v) for k, v in qo.noise.items() if k != "total"), (C1, C3, INK2, "#6a4ce2")):
-        ax.semilogx(qo.offsets, y, color=col, linewidth=1.3, label=names.get(k, k))
+    names = {"reference": "reference x 5", "detector": "detector, as it is", "offset": "offset oscillator, as it is", "vco": "VCO",
+             "filter": "loop filter's resistors"}
+    for k, y in qo.noise.items():
+        if k != "total":
+            ax.semilogx(qo.offsets, y, color=NOISE_COLOURS.get(k, "#008a17"), linewidth=1.3, label=names.get(k, k))
     ax.semilogx(qo.offsets, qo.noise["total"], color=C2, linewidth=2.2, label="total")
     ax.set_ylim(-175, -70)
     ax.set_xlabel("offset (Hz)", color=INK2)

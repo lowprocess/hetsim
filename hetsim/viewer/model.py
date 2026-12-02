@@ -36,13 +36,14 @@ CHOICES = {
     "sideband": ["upper", "lower"],
     "mode": ["pfd", "mixer"],
 }
-BOOLS = {"harmonics"}
+BOOLS = {"harmonics", "resistor_noise"}
 SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
         "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r1"}   # a loop filter's components: edit them in the netlist
 INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus"}
 UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "", "v0": "V", "icp_ma": "mA",
          "kd": "V/rad", "leakage_na": "nA", "noise_floor_dbc_hz": "dBc/Hz", "pole_ratio": "", "duty": "",
-         "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps"}
+         "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps",
+         "floor_dbc_hz": "dBc/Hz"}
 
 # what File > New starts from: the smallest circuit the model accepts, to build on
 NEW_CIRCUIT = """\
@@ -81,7 +82,8 @@ RANGES = {
     "hd2_dbc": (-120, -30, 1, -80), "hd3_dbc": (-120, -30, 1, -80),
     "power_dbm": (-60, 30, 0.5, 0), "v0": (0, 10, 0.05, 0), "icp_ma": (0.01, 10, 0.01, 1), "kd": (0.01, 5, 0.01, 0.5),
     "leakage_na": (0, 1000, 0.1, 1), "noise_floor_dbc_hz": (-240, -180, 0.5, -215),
-    "phase_margin_deg": (10, 85, 0.5, 50), "pole_ratio": (0.05, 1, 0.01, 1), "n": (1, 2000, 1, 2),
+    "phase_margin_deg": (10, 85, 0.5, 50), "pole_ratio": (0.05, 1, 0.01, 0.3), "n": (1, 2000, 1, 2),
+    "floor_dbc_hz": (-180, -120, 0.5, -155),
     "duty": (0.05, 0.95, 0.01, 0.5), "max_harmonic": (1, 100, 1, 5), "slope_db": (0, 10, 0.1, 0),
     "pulse_width_ps": (1, 100000, 1, 100),
     "sd_order": (1, 3, 1, 3), "modulus": (2, 65536, 1, 1000), "mismatch_pct": (0, 30, 0.1, 5),
@@ -868,13 +870,17 @@ class ViewerModel:
                                  req.get("tone_freqs"))
         frame = bool(req.get("sweep_frame"))   # an animation frame: the sweep and X/Y plots are kept as they were
         has_pn = any(t.get("phase_noise") for b in d["blocks"].values() for t in b.get("tones") or []) or \
-            any(b.get("phase_noise") or b.get("noise_floor_dbc_hz") is not None for b in d["blocks"].values())
+            any(b.get("phase_noise") or b.get("noise_floor_dbc_hz") is not None or b.get("floor_dbc_hz") is not None
+                for b in d["blocks"].values())
         if not req.get("phase_noise", True):   # the header's switch: drop it for this update
             for b in d["blocks"].values():
                 for t in b.get("tones") or []:
                     t.pop("phase_noise", None)
                 b.pop("phase_noise", None)            # a VCO's own, and its detector's floor
                 b.pop("noise_floor_dbc_hz", None)
+                b.pop("floor_dbc_hz", None)           # a divider's
+                if b.get("type") == "loop_filter":
+                    b["resistor_noise"] = False
         rbw = float(req["rbw"]) if req.get("rbw") else None
         min_dbm = float(req.get("min_dbm", -200))
         probe = req["probe"]

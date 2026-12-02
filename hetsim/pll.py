@@ -17,7 +17,10 @@ with Kd the detector gain, H the loop filter and N = f_vco / f_pd:
 
     PLL.bandwidth, phase_margin      where |L| = 1, and 180 degrees + its phase there
     PLL.closed_loop(f), error(f)     L / (1 + L): what reference noise sees;  1 / (1 + L): VCO noise
-    PLL.noise                        each contribution to the output phase noise, and the total
+    PLL.sampled                      a charge-pump detector compares once a cycle: L then has its images at every
+                                     multiple of the comparison frequency added to it wherever it closes the loop
+    PLL.noise                        each contribution to the output phase noise, and the total: the reference,
+                                     the detector, the dividers, the VCO and the loop filter's resistors
     PLL.spurs()                      reference spurs, from the detector's ripple through the filter
     PLL.transient()                  lock acquisition: frequency, tuning voltage and phase error against time
     PLL.summary()                    all of it as text
@@ -25,7 +28,7 @@ with Kd the detector gain, H the loop filter and N = f_vco / f_pd:
 The transient is a behavioural, phase-domain model: the detector's output averaged over each time
 step, exact for the loop filter. It shows pull-in, cycle slipping, overshoot and settling, but not
 the ripple inside one reference cycle, so it holds while the loop bandwidth is well below the
-comparison frequency (the usual tenth).
+comparison frequency (the usual tenth). The linear model above has no such limit.
 """
 from __future__ import annotations
 
@@ -46,6 +49,79 @@ POINTS_PER_DECADE = 10  # of the phase-noise profile a loop gives its VCO
 
 class PLLError(ValueError):
     """The wiring around a VCO isn't a loop this model can solve."""
+
+
+# ---------------------------------------------------------------- a detector that samples
+# A phase-frequency detector compares once per cycle of the comparison frequency f_pd, so what it passes on
+# is the phase error sampled at that rate. Round the loop that makes the gain L(s) plus its images:
+#
+#     lambda(s) = sum over m of L(s + j m 2 pi f_pd)
+#
+# and the loop's stability, bandwidth and margin are those of lambda. With L in partial fractions each
+# term's sum has a closed form: sum of 1 / (z + j m w)^k = h^k F_k(h z), h = pi / w, F_1 = coth and
+# F_(k+1) = -F_k' / k. What follows works with G_k = F_k - u^-k, the images without L itself, which is
+# what is left of them well inside the loop where L is very large.
+_COTH_SERIES = np.array([0.0, 1 / 3, 0.0, -1 / 45, 0.0, 2 / 945, 0.0, -1 / 4725, 0.0, 2 / 93555, 0.0, -1382 / 638512875])
+
+
+def _kernel_series() -> dict:
+    out, series = {}, np.polynomial.Polynomial(_COTH_SERIES)         # coth u - 1/u
+    for k in range(1, 5):
+        out[k] = series
+        series = -series.deriv() / k
+    return out
+
+
+_KERNEL_SERIES = _kernel_series()
+
+
+def _image_kernel(k: int, u):
+    """G_k(u): the images' share of the sum for a pole of multiplicity term k, per h^k."""
+    u = np.asarray(u, complex)
+    small = np.abs(u) < 0.3
+    some = small.any()
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        us = np.where(small, 1.0, u) if some else u
+        c = 1.0 / np.tanh(us)
+        d = c * c - 1
+        direct = (c if k == 1 else d if k == 2 else c * d if k == 3 else d * (3 * c * c - 1) / 3) - us ** -k
+    if not some:
+        return direct
+    return np.where(small, _KERNEL_SERIES[k](np.where(small, u, 0.0)), direct)
+
+
+def _partial_fractions(zeros, poles, gain) -> list[tuple[complex, list[complex]]] | None:
+    """gain prod(s - z) / prod(s - p) as [(pole, [r_1 .. r_m])], the terms r_k / (s - pole)^k. Poles within a
+    millionth of each other count as one repeated. None if one repeats more than four times."""
+    groups = []                                              # [pole, multiplicity]
+    for p in sorted(poles, key=abs):
+        for g in groups:
+            if abs(p - g[0]) <= 1e-6 * max(abs(p), abs(g[0])) or p == g[0]:
+                g[0] = (g[0] * g[1] + p) / (g[1] + 1)
+                g[1] += 1
+                break
+        else:
+            groups.append([complex(p), 1])
+    out = []
+    for p, m in groups:
+        if m > 4:
+            return None
+        num = np.array([1.0 + 0j])                           # in t = s - p, ascending powers
+        for z in zeros:
+            num = np.convolve(num, [p - z, 1.0])
+        den = np.array([1.0 + 0j])
+        for q, mq in groups:
+            if q != p:
+                for _ in range(mq):
+                    den = np.convolve(den, [p - q, 1.0])
+        c = []                                               # the series of num / den, to t^(m-1)
+        for n in range(m):
+            acc = num[n] if n < len(num) else 0.0
+            for k in range(1, min(n, len(den) - 1) + 1):
+                acc -= den[k] * c[n - k]
+            c.append(acc / den[0])
+        out.append((p, [gain * c[m - k] for k in range(1, m + 1)]))
+    return out
 
 
 def _ref(port) -> str:
@@ -108,6 +184,34 @@ def trace_paths(circuit, port, _seen=frozenset()) -> list[tuple[dict, tuple]]:
                        "amplifiers, attenuators, splitters, dividers, multipliers and mixers")
     return [({o: c * scale for o, c in form.items()}, passed + (name,))
             for form, passed in trace_paths(circuit, (name, "in"), seen)]
+
+
+def _divider_noise(circuit, port, gain: float = 1.0, _seen=frozenset()) -> float:
+    """The phase noise the dividers behind an input port add of their own (their floor_dbc_hz), as it arrives
+    at the port: rad^2/Hz against the carrier there, summed. Each is scaled by what follows it, as any phase
+    is: a later divide-by-n lowers it by n, a multiplier raises it."""
+    drv = circuit.wires.get(port)
+    if drv is None or drv in _seen:
+        return 0.0
+    seen = _seen | {drv}
+    name, _ = drv
+    b = circuit.blocks[name]
+    if b.kind in ("source", "vco"):
+        return 0.0
+    if b.kind == "splitter":
+        return _divider_noise(circuit, (name, "sum"), gain, seen)
+    if "lo" in b.ports and "rf" in b.ports:                  # a mixer passes the phase of both inputs as it is
+        return _divider_noise(circuit, (name, "lo"), gain, seen) + _divider_noise(circuit, (name, "rf"), gain, seen)
+    if "in" not in b.ports:
+        return 0.0
+    own = 0.0
+    if b.kind == "divider":
+        if b.floor is not None:
+            own = 10 ** (b.floor / 10) * gain * gain
+        gain = gain / float(b.n)
+    elif b.kind == "multiplier":
+        gain = gain * float(b.n)
+    return own + _divider_noise(circuit, (name, "in"), gain, seen)
 
 
 def trace_origin(circuit, port) -> tuple[str, Fraction, list[str]]:
@@ -205,6 +309,8 @@ class PLL:
     pump: tuple = (0.0, 0.0, 0.0)    # the charge pump as it is: (mismatch, dead zone s, standing current A)
     feedback_text: str = ""          # an offset loop's feedback, in words
     mode: str = "pfd"
+    sampled: bool = False            # the detector compares once a cycle, so the loop gain has images (a pfd)
+    out_of_reach: bool = False       # a designed filter's bandwidth and margin can't be had from a loop sampled this slowly
     kd: float = 0.0                  # A/rad (pfd) or V/rad (mixer), at the detector's operating point
     kd0: float = 0.0                 # ...of the ideal detector
     kv: float = 0.0                  # Hz/V
@@ -242,39 +348,124 @@ class PLL:
             h = h / (s - pi)
         return h
 
-    def open_loop(self, f):
-        """L(j 2 pi f); f > 0."""
+    def open_loop(self, f, sampled: bool | None = None):
+        """The gain round the loop at f > 0, from the detector's output back to it.
+
+        A phase-frequency detector compares once per cycle, so what goes round is L and its images at every
+        multiple of the comparison frequency: lambda(f) = sum of L(f + m f_pd). That is what the loop's
+        stability, bandwidth and phase margin are read from, and it repeats every f_pd, so it means something
+        up to half of that. Well below f_pd it is L. sampled=False gives L alone; a mixer-type detector
+        doesn't sample, and its loop gain is L."""
         f = np.atleast_1d(np.asarray(f, float))
-        return self.loop_gain * self.filter_response(f) / (2j * math.pi * f)
+        gain = self.loop_gain * self.filter_response(f) / (2j * math.pi * f)
+        if sampled is None:
+            sampled = self.sampled
+        return gain + self._images(f) if sampled and self.f_pd > 0 else gain
+
+    def _images(self, f):
+        """lambda - L: the loop gain's images, infinite at a multiple of the comparison frequency."""
+        key = (self.zpk and (tuple(self.zpk[0]), tuple(self.zpk[1]), self.zpk[2]), self.loop_gain, self.f_pd)
+        if getattr(self, "_terms_key", None) != key:
+            z, p, k = self.zpk if self.zpk is not None else ((), (), 1.0)
+            self._terms = _partial_fractions(list(z), list(p) + [0.0], self.loop_gain * k)
+            self._terms_key = key
+        h = 0.5 / self.f_pd
+        s = 2j * math.pi * f
+        if self._terms is None:                              # a pole repeated too often for the closed forms: add them up
+            m = np.arange(1, 2001) * self.f_pd
+            up = np.abs(f[:, None] + m)
+            dn = f[:, None] - m
+            both = lambda x: self.loop_gain * self.filter_response(x) / (2j * math.pi * x)  # noqa: E731
+            with np.errstate(divide="ignore", invalid="ignore"):
+                low = both(np.abs(dn).ravel()).reshape(dn.shape)
+                return (both(up.ravel()).reshape(up.shape) + np.where(dn < 0, np.conj(low), low)).sum(axis=1)
+        total = np.zeros(f.shape, complex)
+        for pole, res in self._terms:
+            for k, r in enumerate(res, start=1):
+                total = total + r * h ** k * _image_kernel(k, h * (s - pole))
+        return total
 
     def closed_loop(self, f):
-        """L / (1 + L): the loop's lowpass, seen by reference and detector noise (times N)."""
-        g = self.open_loop(f)
-        return g / (1 + g)
+        """L / (1 + lambda): the loop's lowpass, seen by reference and detector noise (times N). lambda is L
+        with a detector that doesn't sample, and L with its images with one that does (see open_loop)."""
+        f = np.atleast_1d(np.asarray(f, float))
+        gain = self.open_loop(f, sampled=False)
+        if not (self.sampled and self.f_pd > 0):
+            return gain / (1 + gain)
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            out = gain / (1 + gain + self._images(f))
+        return np.where(np.isfinite(out), out, 0.0)          # at a multiple of f_pd the sampled error is a DC one: held
 
     def error(self, f):
-        """1 / (1 + L): the loop's highpass, seen by VCO noise and by anything on the tuning line. One at DC
+        """1 - closed_loop: the loop's highpass, seen by VCO noise and by anything on the tuning line. One at DC
         and below is meaningless, so f <= 0 gives 0."""
         f = np.asarray(f, float)
-        safe = np.where(f > 0, f, 1.0)
-        return np.where(f > 0, 1.0 / (1 + self.open_loop(safe).reshape(np.shape(safe))), 0.0)
+        safe = np.atleast_1d(np.where(f > 0, f, 1.0))
+        gain = self.open_loop(safe, sampled=False)
+        if self.sampled and self.f_pd > 0:
+            with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+                im = self._images(safe)
+                out = (1 + im) / (1 + gain + im)
+            out = np.where(np.isfinite(out), out, 1.0)
+        else:
+            out = 1.0 / (1 + gain)
+        return np.where(f > 0, out.reshape(np.shape(f)), 0.0)
 
-    def _margins(self) -> None:
+    def line_gain(self, f):
+        """What the loop leaves of a line that its own detector puts on the tuning line: one born there once a
+        cycle, as the charge pump's ripple and a fractional-N divider's pattern are. With a detector that doesn't
+        sample this is the error response. With one that does, the line is a train of pulses, and the loop
+        answers the train: 1 / (1 + lambda) of it is left, and at a multiple of the comparison frequency all
+        of it, since that is the steady pulse the lock itself settles on."""
+        f = np.atleast_1d(np.asarray(f, float))
+        if not (self.sampled and self.f_pd > 0):
+            return np.atleast_1d(self.error(f))
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            out = 1.0 / (1 + self.open_loop(np.where(f > 0, f, 1.0)))
+        k = f / self.f_pd
+        steady = (np.abs(k - np.round(k)) < 1e-9) & (np.round(k) >= 1)
+        return np.where(steady, 1.0, np.where(np.isfinite(out) & (f > 0), out, 0.0))
+
+    def _margins(self, known: tuple | None = None) -> bool:
+        """Bandwidth and phase margin: where the gain round the loop falls through one, and how far its phase is
+        from a half turn there. With a sampling detector the gain is periodic, and is looked at up to half the
+        comparison frequency; still above one there, the loop is unstable however its filter is set.
+
+        known: (bandwidth, margin) already solved for; taken if that is where the gain last falls through one.
+        Returns whether it was."""
         from scipy.optimize import brentq
-        top = max(self.f_pd, self.bandwidth or 0.0, 1.0)
-        f = np.logspace(-3, math.log10(top) + 2, 1600)
+        if self.sampled and self.f_pd > 0:
+            f = np.geomspace(min(1e-3, self.f_pd * 1e-9), self.f_pd / 2, 1600)
+        else:
+            top = max(self.f_pd, self.bandwidth or 0.0, 1.0)
+            f = np.logspace(-3, math.log10(top) + 2, 1600)
         mag = np.abs(self.open_loop(f))
         down = np.nonzero((mag[:-1] >= 1) & (mag[1:] < 1))[0]
         if not len(down):
-            self.bandwidth = self.phase_margin = None
-            return
+            if self.sampled and self.f_pd > 0 and mag[-1] >= 1:
+                self.bandwidth, self.phase_margin = self.f_pd / 2, 0.0       # past the sampled loop's limit
+            else:
+                self.bandwidth = self.phase_margin = None
+            return False
         i = down[-1]
+        if known is not None and f[max(i - 1, 0)] <= known[0] <= f[min(i + 2, len(f) - 1)]:
+            self.bandwidth, self.phase_margin = known
+            return True
         # bracketed a grid point wider than the crossing: rounding can put it exactly on one
         fc = brentq(lambda x: abs(self.open_loop(10 ** x)[0]) - 1, math.log10(f[max(i - 1, 0)]),
-                    math.log10(f[min(i + 2, len(f) - 1)]))
+                    math.log10(f[min(i + 2, len(f) - 1)]), xtol=1e-13)
         self.bandwidth = 10 ** fc
         ph = math.degrees(cmath.phase(self.open_loop(self.bandwidth)[0]))
         self.phase_margin = (ph + 360.0) % 360.0 - 180.0
+        return False
+
+    def gain_span(self, points: int = 300) -> np.ndarray:
+        """Frequencies to draw the loop gain over: two decades either side of the bandwidth, and with a detector
+        that samples no further than half the comparison frequency, past which the gain only repeats."""
+        top = self.bandwidth * 100
+        if self.sampled and self.f_pd > 0:
+            top = min(top, self.f_pd / 2)
+        return np.geomspace(min(self.bandwidth / 100, top / 1e3), top, points)
 
     @property
     def peaking(self) -> tuple[float, float] | None:
@@ -284,7 +475,10 @@ class PLL:
         More phase margin lowers both."""
         if not self.bandwidth:
             return None
-        f = np.geomspace(self.bandwidth / 100, self.bandwidth * 30, 500)
+        top = self.bandwidth * 30
+        if self.sampled and self.f_pd > 0:
+            top = min(top, self.f_pd / 2)
+        f = np.geomspace(self.bandwidth / 100, top, 500)
         return (float(20 * np.log10(np.abs(self.closed_loop(f)).max())),
                 float(20 * np.log10(np.abs(self.error(f)).max())))
 
@@ -303,7 +497,7 @@ class PLL:
         out = []
         for f, a in self.ripple:
             v = a * self.path_gain * abs(self.filter_response(f)[0])
-            beta = v * self.kv / f * (abs(self.error(f)) if self.locked else 1.0)
+            beta = v * self.kv / f * (abs(self.line_gain(f)[0]) if self.locked else 1.0)
             if beta > 0:
                 out.append((f, 20 * math.log10(abs(_j1(beta)) / max(abs(_j0(beta)), 1e-9) + 1e-30)))   # against the carrier left
         return out
@@ -499,7 +693,8 @@ class PLL:
                                  f"{fmt_freq(self.offsets[0])} to {fmt_freq(self.offsets[-1])}" +
                              (f"; a hump of {self.noise_hump:.1f} dB" if self.noise_hump >= 0.5 else "; no hump")))
         w = max(len(k) for k, _ in rows)
-        text = head + "\n" + "\n".join(f"  {k:<{w}}  {v}" for k, v in rows)
+        gap = "\n" + " " * (w + 4)             # a value's further lines sit under its first
+        text = head + "\n" + "\n".join(f"  {k:<{w}}  {gap.join(x.strip() for x in v.split(chr(10)))}" for k, v in rows)
         return text + "".join(f"\n  note: {m}" for m in self.warnings)
 
     def noise_table(self) -> str:
@@ -556,17 +751,19 @@ def _extended(profile):
     return at
 
 
-def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None) -> tuple | None:
+def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None, lf=None, dividers: float = 0.0) -> tuple | None:
     """The VCO's phase noise in the loop. Fills pll.offsets and pll.noise; returns the profile for its tone,
     over the offsets the profiles span between them.
 
     sources: [(label, profile, dB)] for each oscillator the loop follows: its profile raised by dB (its
     frequency's share in the VCO's), through the loop's lowpass. modulator: (Hz, A^2/Hz), the
-    fractional-N divider's noise as current on the tuning line (hetsim.fracn)."""
+    fractional-N divider's noise as current on the tuning line (hetsim.fracn). lf: the loop filter, for its
+    resistors' noise on the tuning line. dividers: the dividers' own phase noise as it reaches the detector,
+    rad^2/Hz against the carrier (see _divider_noise)."""
     ends = [(p[0][0], p[-1][0]) for p in [x[1] for x in sources] + [vco_free] if p]
     if modulator is not None:
         ends.append((max(float(modulator[0][0]), 10.0), float(modulator[0][-1])))
-    if not ends and pd_floor is None:
+    if not ends and pd_floor is None and not dividers:
         return None
     lo, hi = (min(a for a, _ in ends), max(b for _, b in ends)) if ends else (100.0, 1e7)
     if hi <= lo:
@@ -592,8 +789,16 @@ def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None) -> tuple 
         psd = smooth_psd(modulator[0], modulator[1], offs) * (pll.n / pll.kd) ** 2 / 2
         with np.errstate(divide="ignore"):
             parts["modulator"] = 10 * np.log10(psd) + cl
+    if dividers:                                             # at the detector's input, like the reference: times N
+        parts["divider"] = 10 * math.log10(dividers) + 20 * math.log10(pll.n) + cl
     if vco_free:
         parts["vco"] = _extended(vco_free)(offs) + er
+    sv = lf.noise_voltage(offs) if lf is not None and parts else None
+    if sv is not None:
+        # volts on the tuning line are frequency at the VCO: phase kv v / (j f), half of it in one sideband,
+        # and held down by the loop as the VCO's own noise is
+        with np.errstate(divide="ignore"):
+            parts["filter"] = 10 * np.log10(sv * (pll.kv / offs) ** 2 / 2) + er
     total = 10 * np.log10(sum(10 ** (y / 10) for y in parts.values()))
     keep = np.isfinite(total)
     if not keep.any():
@@ -608,13 +813,64 @@ def _detector_jitter(pll: PLL) -> float:
     if pll.offsets is None or len(pll.offsets) < 2:
         return 0.0
     f = pll.offsets
-    inv = np.abs(1.0 / pll.open_loop(f)) ** 2            # the loop's lowpass back to its highpass: E / CL = 1 / L
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv = np.abs(pll.error(f) / pll.closed_loop(f)) ** 2     # the loop's lowpass back to its highpass
+    inv = np.where(np.isfinite(inv), inv, 0.0)
     lin = np.zeros(len(f))
     for k, y in pll.noise.items():
         if k not in ("total", "modulator"):              # the modulator's pattern is already in the sequence
-            lin += 10 ** (y / 10) * (1.0 if k == "vco" else inv)
+            lin += 10 ** (y / 10) * (1.0 if k in ("vco", "filter") else inv)
     rad = math.sqrt(2 * float(np.sum((lin[1:] + lin[:-1]) / 2 * np.diff(f)))) / pll.n
     return rad / (2 * math.pi * pll.f_pd)
+
+
+_AIMS: dict = {}
+
+
+def _aim_sampled(pll: PLL, lf, current: bool) -> None:
+    """A designed filter gives its bandwidth and phase margin to the loop as it is, and with a detector that
+    samples the loop gain is L and its images. So L is aimed a little narrower and with a little more margin,
+    until the sampled gain at the bandwidth asked for is one, at the margin asked for. Past what any filter
+    of this form can do (the bandwidth too large a part of the comparison frequency, or too much margin for
+    it), the plain design stays and the loop reports what it gets."""
+    from scipy.optimize import root
+    want = -cmath.exp(1j * math.radians(lf.pm))              # the loop gain at the crossover
+
+    def miss(x):
+        pm = x[1]
+        if not 0.5 < pm < 89.95:
+            raise ValueError
+        lf.configure(pll.loop_gain, current, bw=lf.bw * math.exp(x[0]), pm=pm)
+        pll.zpk = lf.zpk
+        d = pll.open_loop(lf.bw)[0] / want
+        return [math.log(abs(d)), math.degrees(cmath.phase(d))]
+
+    # the aim depends on the filter's shape and on how wide the loop is against the comparison frequency, not
+    # on the loop's gain, so it is found once for each
+    key = (lf.order, lf.pm, lf.pole_ratio, float(f"{lf.bw / pll.f_pd:.12g}"))
+    aim = _AIMS.get(key)
+    try:
+        if aim is None:
+            aim = tuple(root(miss, [0.0, lf.pm], method="hybr", tol=1e-12).x)   # judged by what it leaves, below
+        ok = bool(aim) and max(abs(v) for v in miss(aim)) < 1e-8
+    except (ValueError, FloatingPointError, ZeroDivisionError):
+        ok, aim = False, ()
+    if len(_AIMS) > 4096:
+        _AIMS.clear()
+    _AIMS[key] = aim
+    if ok:
+        ok = pll._margins(known=(lf.bw, lf.pm))              # ...and that is where its gain last falls through one
+    pll.out_of_reach = not ok
+    if ok:
+        return
+    lf.configure(pll.loop_gain, current)                     # out of reach: the plain design, and what it gives
+    pll.zpk = lf.zpk
+    pll._margins()
+    if pll.bandwidth is not None:
+        note = (f"{lf.name} can't give {fmt_freq(lf.bw, 4)} with {lf.pm:g}° of margin to a loop comparing at "
+                f"{fmt_freq(pll.f_pd, 4)}: with the detector comparing once a cycle it comes to "
+                f"{fmt_freq(pll.bandwidth, 4)} and {pll.phase_margin:.0f}°")
+        pll.warnings[:] = [w for w in pll.warnings if not w.startswith(f"{lf.name} can't give")] + [note]
 
 
 def _filter_text(lf) -> str:
@@ -629,8 +885,12 @@ def _filter_text(lf) -> str:
     parts = lf.components()
     if parts:
         unit = lambda k: "F" if k[0] == "c" else "Ω"  # noqa: E731
-        txt += "\n" + " " * 15 + ("as built: " if not lf.designed else "passive network: ") + \
+        txt += "\n" + ("as built: " if not lf.designed else "passive network: ") + \
                ", ".join(f"{k.upper()} {fmt_si(v, unit(k))}" for k, v in parts.items())
+    elif lf.designed and lf.current and lf.zpk is not None:
+        txt += "\n" + (f"no passive network: resistors and capacitors can't put its poles this close together "
+                                  f"(pole_ratio {lf.pole_ratio:g}); 0.2 to 0.6 gives a practical one. Its resistors' "
+                                  "noise isn't counted")
     return txt
 
 
@@ -697,7 +957,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     pd_name, lf, gain = hit
     pd = circuit.blocks[pd_name]
     pll = PLL(**base, detector=pd_name, loop_filter=lf.name if lf else None, mode=pd.mode, kd=pd.gain, kd0=pd.gain,
-              path_gain=gain, freq=vco.clamp(vco.f0))
+              path_gain=gain, freq=vco.clamp(vco.f0), sampled=pd.mode == "pfd")
 
     def fail(msg):
         pll.reason = msg
@@ -773,12 +1033,17 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
         if lf is not None:
             lf.configure(pll.loop_gain, current)
             pll.zpk = lf.zpk
-        pll._margins()
+        if lf is not None and lf.designed and pll.sampled and lf.bw > 1e-4 * f_pd:
+            _aim_sampled(pll, lf, current)
+        else:
+            pll._margins()
 
     close_loop()
     # each oscillator the loop follows: its noise reaches the VCO by its frequency's share in the VCO's
     sources = [("reference", tones[o].phase_noise, 20 * math.log10(abs(float(c)) * pll.n)) for o, c in ref_form.items()]
     sources += [(o, tones[o].phase_noise, 20 * math.log10(abs(float(c)) * pll.n)) for o, c in fb_form.items() if o != name]
+
+    div_noise = sum(_divider_noise(circuit, (pd_name, port)) for port in ("ref", "fb"))
 
     # a fractional-N divider's pattern and the charge pump as it is (hetsim.fracn)
     drive = None
@@ -817,10 +1082,15 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
             close_loop()
             if not (pd.dead_zone or pd.mismatch) or pll.bandwidth is None:
                 break
-            _loop_noise(pll, sources, pd.pn_floor, vco.pn_free)      # the loop's own noise smooths the pump's bend
+            _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, lf=lf, dividers=div_noise)   # the loop's own noise smooths the pump's bend
             jitter = _detector_jitter(pll)
         pll.pump = (pd.mismatch, pd.dead_zone, (pd.icp * pd.mismatch) * pd.on_time * f_pd - pd.leak)
     pll.filter_text = _filter_text(lf)
+    if lf is not None and lf.designed:
+        tiny = [k.upper() for k, v in lf.components().items() if k[0] == "c" and v < 1e-12]
+        if tiny:
+            pll.warnings.append(f"{lf.name}'s passive network needs {' and '.join(tiny)} below 1 pF, less than the stray "
+                                "capacitance around them: more pump current, less phase margin or a lower order raises them")
     pll.ripple = pd.ripple(f_pd) + ([(float(part) * f_pd, a) for part, a in drive.lines] if drive else [])
 
     in_range = (vco.fmin is None or target >= vco.fmin) and (vco.fmax is None or target <= vco.fmax)
@@ -841,7 +1111,10 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
         pll.warnings.append(f"not locked: {pll.reason} (more detector gain, kvco or filter gain is needed)")
     elif pll.phase_margin <= 0:
         pll.freq = target
-        pll.reason = f"the loop is unstable (phase margin {pll.phase_margin:.0f}°)"
+        pll.reason = (f"the loop is unstable: its gain is still above one at half the comparison frequency "
+                      f"{fmt_freq(f_pd, 4)}, and a detector that compares once a cycle can't hold a loop that wide"
+                      if pll.sampled and pll.bandwidth >= f_pd / 2 * (1 - 1e-9)
+                      else f"the loop is unstable (phase margin {pll.phase_margin:.0f}°)")
         pll.warnings.append(f"not locked: {pll.reason}")
     elif lf is None and abs(target - vco.f0) > pd.gain * gain * vco.kv:
         pll.freq = vco.clamp(vco.f0)
@@ -855,8 +1128,10 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
                                 f"near {fmt_freq(pll.bandwidth, 3)}")
         if pll.bandwidth > BW_LIMIT * pll.f_pd * (1 + 1e-6):
             pll.warnings.append(f"loop bandwidth {fmt_freq(pll.bandwidth, 3)} is over a tenth of the comparison "
-                                f"frequency {fmt_freq(pll.f_pd, 4)}: a real loop samples once a cycle and is less "
-                                "stable than this continuous model says")
+                                f"frequency {fmt_freq(pll.f_pd, 4)}: " +
+                                ("the bandwidth, margin and noise here allow for the detector comparing once a cycle, "
+                                 "but the lock transient is averaged over cycles and is smoother than the real one"
+                                 if pll.sampled else "the lock transient's averaged model is doubtful there"))
         if pll.kappa < 0.5:
             pll.warnings.append(f"the detector's dead zone leaves it {-20 * math.log10(pll.kappa):.0f} dB short of its "
                                 "gain: the phase error sits inside it most of the time")
@@ -869,7 +1144,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     # a short pattern's lines belong on the time-domain grid; a long one's would make it too fine to use
     pd.grid_lines = [float(part) * f_pd for part, _ in pd.drive] if drive and drive.cycles <= 64 else []
     modulator = (drive.noise_f, drive.noise_psd) if drive and drive.noise_f is not None else None
-    profile = _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, modulator) if pll.locked else None
+    profile = _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, modulator, lf, div_noise) if pll.locked else None
     vco.tone.phase_noise = profile if pll.locked else vco.pn_free
     return pll
 
@@ -935,7 +1210,7 @@ class LoopChoice:
         circuit.replace(self.loop_filter, self.block())
 
     def netlist_line(self) -> str:
-        ratio = "" if self.pole_ratio == 1 else f", pole_ratio: {self.pole_ratio:g}"
+        ratio = "" if self.order < 3 or self.pole_ratio == 0.3 else f", pole_ratio: {self.pole_ratio:g}"
         return (f"{self.loop_filter}: {{type: loop_filter, order: {self.order}, bw: {self.bw:.6g}, "
                 f"phase_margin_deg: {self.phase_margin:g}{ratio}}}")
 
@@ -966,6 +1241,12 @@ class LoopChoice:
             ok = [r for r in rs if r["ok"]]
             best = min(ok or rs, key=lambda r: r["rms_deg"])
             text.append(line("*" if best["ok"] else best["why"][:8], best))
+        cut = []                                # margins the detector's sampling allows only in a narrower loop
+        for pm in sorted({r["phase_margin"] for r in self.rows if r["why"] == "sampling"}):
+            wide = max((r["bw"] for r in self.rows if r["phase_margin"] == pm and r.get("reached", True)), default=None)
+            cut.append(f"{pm:g}° " + ("not at all" if wide is None else f"up to {fmt_freq(wide, 3)}"))
+        if cut:
+            text += ["", "  sampling at the comparison frequency limits the margin a wide loop can have: " + ", ".join(cut)]
         cost = self.hump_cost()
         if cost is not None:
             text += ["", f"  the hump limit costs noise here: {fmt_freq(cost['bw'], 4)} at {cost['phase_margin']:g}° has "
@@ -992,7 +1273,7 @@ def _loop_figures(circuit, vco: str, start=None, timed: bool = False) -> dict | 
     sp = p.spurs()
     r = dict(bw=p.bandwidth, phase_margin=p.phase_margin, rms_deg=noise[0] if noise else 0.0,
              peaking_db=max(p.peaking), spur_dbc=max((d for _, d in sp), default=None), f_pd=p.f_pd,
-             hump_db=p.noise_hump)
+             hump_db=p.noise_hump, reached=not p.out_of_reach)
     if timed:
         hop = start if start is not None else (p.f0 if abs(p.f0 - p.target) > 1e-6 * p.target else p.target - p.f_pd * p.n)
         tr = p.transient(start=hop, duration=60.0 / p.bandwidth, points=600)
@@ -1008,7 +1289,8 @@ def optimise_loop_filter(circuit, vco: str | None = None, order: int | None = No
 
     Every bandwidth up to bw_limit x the comparison frequency is tried with each phase margin, as a loop
     filter designed for the loop (order and pole_ratio default to those of the filter that is there). A
-    candidate must lock, keep its peaking (see PLL.peaking) within max_peaking_db, and when they are given
+    candidate must lock with the bandwidth and margin it was designed for (a detector comparing once a cycle
+    puts much margin out of reach of a wide loop), keep its peaking (see PLL.peaking) within max_peaking_db, and when they are given
     keep its worst spur below max_spur_dbc and the hump in its phase noise (see PLL.noise_hump) within
     max_hump_db: that last is the limit to set for a noise profile that falls away flat. Among
     those, the least rms phase error wins; candidates within noise_slack (3 %) of it are then timed locking
@@ -1045,7 +1327,9 @@ def optimise_loop_filter(circuit, vco: str | None = None, order: int | None = No
             return dict(bw=bw, phase_margin=pm, rms_deg=float("inf"), peaking_db=float("inf"), spur_dbc=None, ok=False,
                         why="no lock", hump_db=float("inf"))
         r.update(bw=bw, phase_margin=pm, ok=True, why="")
-        if r["peaking_db"] > max_peaking_db + 1e-9:
+        if not r["reached"]:                                 # the sampled loop can't have this bandwidth with this margin
+            r.update(ok=False, why="sampling")
+        elif r["peaking_db"] > max_peaking_db + 1e-9:
             r.update(ok=False, why="peaking")
         elif max_spur_dbc is not None and r["spur_dbc"] is not None and r["spur_dbc"] > max_spur_dbc:
             r.update(ok=False, why="spur")
@@ -1064,7 +1348,7 @@ def optimise_loop_filter(circuit, vco: str | None = None, order: int | None = No
         ok = [r for r in rows if r["ok"]]
         if not ok:
             # what stands in the way of a flat profile: the hump left by the quietest filter the other limits allow
-            others = [r for r in rows if math.isfinite(r["rms_deg"]) and r["why"] in ("", "hump")]
+            others = [r for r in rows if math.isfinite(r["rms_deg"]) and r["why"] in ("", "hump")]   # not "sampling": those aren't to be had
             quiet = min(others, key=lambda r: r["rms_deg"], default=None)
             hint = "" if max_hump_db is None or quiet is None else (
                 f". The quietest filter the other limits allow, {fmt_freq(quiet['bw'], 3)} at {quiet['phase_margin']:g}°, "

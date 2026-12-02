@@ -20,7 +20,9 @@ blocks:
     mismatch_pct: 5         # the up pump over the down pump
     on_time_ns: 1.5         # both conduct this long each cycle
     leakage_na: 1
-  lf:    {type: loop_filter, order: 4, bw: 100kHz, phase_margin_deg: 50, pole_ratio: 0.6}
+  # its three poles are spaced by the default pole_ratio, 0.3. Closer together (0.6) they filter the modulator a
+  # little harder, but the network then needs 12 k in series with the VCO, and that resistor's noise doubles the jitter
+  lf:    {type: loop_filter, order: 4, bw: 100kHz, phase_margin_deg: 50}
   vco:
     type: vco
     name: LO

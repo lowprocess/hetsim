@@ -1,4 +1,5 @@
 """VCO, phase detector, loop filter, divider, multiplier and comb generator; phase-locked loops."""
+import cmath
 import math
 from fractions import Fraction
 
@@ -205,7 +206,11 @@ def test_designed_filter_gives_the_loop_asked_for(order, ratio):
     assert p.locked
     assert p.bandwidth == pytest.approx(7e3, rel=1e-6)
     assert p.phase_margin == pytest.approx(55, abs=1e-4)
-    # the phase peaks at the crossover: either side has less margin
+    # behind a detector that doesn't sample the loop gain is L itself, and its phase peaks at the crossover:
+    # either side has less margin
+    c = synth(pd=PhaseDetector(mode="mixer", kd=0.5), lf=LoopFilter(order=order, bw="7kHz", phase_margin_deg=55, pole_ratio=ratio))
+    p = c.pll("vco")
+    assert not p.sampled and p.bandwidth == pytest.approx(7e3, rel=1e-6) and p.phase_margin == pytest.approx(55, abs=1e-4)
     for f in (0.8 * p.bandwidth, 1.25 * p.bandwidth):
         assert np.degrees(np.angle(p.open_loop(f)[0])) + 180 < 55 + 1e-6 or order == 1
 
@@ -315,7 +320,7 @@ def test_reference_spur_level():
     ripple = r["lf.out"].get("REF/100")
     z = abs(c["lf"].response(100e3)[0])
     assert ripple.power_dbm == pytest.approx(10 * math.log10((2 * 50e-9 * z) ** 2 / (2 * Z0)) + 30, abs=1e-6)
-    beta = 2 * 50e-9 * z * 5e6 / 100e3 * abs(1 / (1 + p.open_loop(100e3)[0]))
+    beta = 2 * 50e-9 * z * 5e6 / 100e3       # all of it: the steady pulse is what the lock settles on, not an error to take back
     want = 20 * math.log10(beta / 2)
     assert p.spurs()[0] == pytest.approx((100e3, want), abs=1e-3)
     out = r["vco.out"]
@@ -331,8 +336,11 @@ def test_higher_order_filters_lower_the_spurs():
         c = synth(noise=False, pd=PhaseDetector(icp_ma=1, leakage_na=50), lf=LoopFilter(order=order, bw="5kHz"))
         return [dbc for _, dbc in c.pll("vco").spurs()]
     by_order = [spurs(o) for o in (1, 2, 3, 4)]
-    for a, b in zip(by_order, by_order[1:]):
+    for a, b in zip(by_order, by_order[1:3]):
         assert all(y < x for x, y in zip(a, b))
+    # a fourth pole, spaced above the third (pole_ratio 0.3), is past the first harmonic: it helps the higher ones
+    third, fourth = by_order[2], by_order[3]
+    assert fourth[0] == pytest.approx(third[0], abs=0.5) and fourth[1] < third[1] - 1 and fourth[2] < third[2] - 3
     assert by_order[0][0] - by_order[1][0] > 12 and by_order[1][2] - by_order[3][2] > 10
 
 
@@ -916,7 +924,8 @@ def test_divider_loop_against_offset_loop():
     assert po.phase_noise(1e4, "offset") == pytest.approx(-138, abs=0.2)  # the offset oscillator's own, as it is
     assert pd.phase_noise(1e4) - po.phase_noise(1e4) > 15                 # so the loop is that much cleaner inside
     assert pd.phase_noise(1e7) == pytest.approx(po.phase_noise(1e7), abs=0.1)     # and no different far outside
-    assert pd.zpk[2] / po.zpk[2] == pytest.approx(105)                    # the same bandwidth from 105 times the loop gain
+    # the same bandwidth from 105 times the loop gain, but for what each filter allows for its detector's sampling
+    assert pd.zpk[2] / po.zpk[2] == pytest.approx(105, rel=1e-3)
     # the offset oscillator leaks out: mixer isolation 35 dB, buffer 40 dB, splitter 25 dB below its 7 dBm
     out = ro["split.a"]
     assert out.power("OFS") == pytest.approx(7 - 35 - 40 - 25, abs=0.05)
@@ -956,20 +965,20 @@ def test_peaking_follows_the_phase_margin():
     peak = lambda pm: synth(lf=LoopFilter(order=3, bw="5kHz", phase_margin_deg=pm)).pll("vco").peaking  # noqa: E731
     low, mid, high = peak(45), peak(60), peak(75)
     assert low[0] > mid[0] > high[0] > 0 and low[1] > mid[1] > high[1] > 0
-    assert low[0] == pytest.approx(3.3, abs=0.15) and high[0] == pytest.approx(0.9, abs=0.15)
+    assert low[0] == pytest.approx(3.2, abs=0.15) and high[0] == pytest.approx(0.6, abs=0.15)
     assert "peaking 2.6 dB" in synth().pll("vco").summary()        # the closed loop's rise at 50 degrees
 
 
 def test_noise_hump_measures_how_far_the_profile_climbs_back():
     off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
     flat = off.pll("vco")
-    assert flat.noise_hump < 1.0 and "a hump of 0.7 dB" in flat.summary()
+    assert flat.noise_hump < 0.5 and flat.summary().endswith("; no hump")
     y = flat.noise["total"][flat.offsets >= 1e5]
     assert y.max() - y[0] < 1.0                                    # past 100 kHz it never rises 1 dB above where it was
     off.replace("lf", LoopFilter(order=3, bw="200kHz", phase_margin_deg=50))        # too narrow to hold the VCO down
     assert off.pll("vco").noise_hump == pytest.approx(13.8, abs=0.3)
     div, _ = load(EXAMPLES / "pll_divider_loop.yaml")
-    assert div.pll("vco").noise_hump < 1.0
+    assert div.pll("vco").noise_hump == pytest.approx(1.0, abs=0.1) and "a hump of 1.0 dB" in div.pll("vco").summary()
     assert synth(noise=False).pll("vco").noise_hump == 0.0         # nothing to climb
 
 
@@ -982,21 +991,24 @@ def test_optimiser_flattens_the_offset_loop_and_speeds_its_lock():
     b = ch.before
     assert (b["bw"], b["phase_margin"]) == pytest.approx((200e3, 50), rel=1e-4) and b["cycle_slips"] > 100
     assert b["hump_db"] == pytest.approx(13.8, abs=0.3)
-    # as wide as the comparison frequency allows, with a great deal of margin: half the noise, no hump, a lock
-    # an order of magnitude sooner without a slip, at the price of the spur
-    assert ch.bw == pytest.approx(5e6) and ch.phase_margin == 85 and ch.limits["bw_max"] == pytest.approx(5e6)
-    assert ch.rms_deg < 0.5 * b["rms_deg"] and ch.peaking_db < 0.5 and ch.hump_db <= 1.0
+    # as wide as the comparison frequency allows, with as much margin as its sampling leaves there: half the noise,
+    # no hump, a lock an order of magnitude sooner without a slip, at the price of the spur
+    assert ch.bw == pytest.approx(5e6) and ch.phase_margin == 70 and ch.limits["bw_max"] == pytest.approx(5e6)
+    assert ch.rms_deg < 0.5 * b["rms_deg"] and ch.peaking_db < 1.0 and ch.hump_db < 0.5
     assert ch.lock_time < b["lock_time"] / 10 and ch.cycle_slips == 0
-    assert b["spur_dbc"] < -150 and -115 < ch.spur_dbc < -105
+    assert b["spur_dbc"] < -150 and -130 < ch.spur_dbc < -120
     # every row obeys the limits it is marked as meeting
     assert all(r["peaking_db"] <= 1.5 + 1e-6 and r["hump_db"] <= 1.0 + 1e-6 for r in ch.rows if r["ok"])
-    assert any(r["why"] == "hump" for r in ch.rows) and any(r["why"] == "peaking" for r in ch.rows)
+    assert {r["why"] for r in ch.rows} == {"", "hump", "peaking", "sampling"}
+    out = [r for r in ch.rows if r["why"] == "sampling"]           # margins the detector's sampling puts out of reach
+    assert all(r["bw"] > 0.02 * 50e6 and r["phase_margin"] >= 75 for r in out) and "limits the margin a wide loop can have: 75° up to" in ch.table()
     text = ch.table()
     assert "before" in text and "chosen" in text and "noise hump up to 1 dB" in text
-    assert "netlist:  lf: {type: loop_filter, order: 3, bw: 5e+06, phase_margin_deg: 85}" in text
-    # the netlist ships with that choice
+    assert "netlist:  lf: {type: loop_filter, order: 3, bw: 5e+06, phase_margin_deg: 70}" in text
+    # the netlist ships with that choice, at order 2: a third pole this far out would want a capacitor under 1 pF
     shipped = load(EXAMPLES / "pll_offset_loop.yaml")[0].pll("vco")
-    assert shipped.bandwidth == pytest.approx(ch.bw, rel=1e-6) and shipped.phase_margin == pytest.approx(85, abs=0.01)
+    assert shipped.bandwidth == pytest.approx(ch.bw, rel=1e-6) and shipped.phase_margin == pytest.approx(70, abs=0.01)
+    assert "order 2" in shipped.filter_text and not shipped.warnings
     noise_peak = lambda p: p.noise["total"][(p.offsets > 2e4) & (p.offsets < 3e6)].max()  # noqa: E731
     assert noise_peak(shipped) < noise_peak(off.pll("vco")) - 15                     # the bump, gone
     ch.apply(off)
@@ -1008,8 +1020,8 @@ def test_optimiser_trades_a_little_noise_for_lock_time_in_the_divider_loop():
     div, _ = load(EXAMPLES / "pll_divider_loop.yaml")
     quiet = optimise_loop_filter(div, start="1.03GHz", max_hump_db=1.0, max_spur_dbc=-115)
     quick = optimise_loop_filter(div, start="1.03GHz", max_hump_db=1.0, max_spur_dbc=-115, noise_slack=0.05)
-    assert (quiet.phase_margin, quick.phase_margin) == (75, 70) and quiet.bw < quick.bw
-    assert quick.rms_deg < 1.05 * quiet.rms_deg and quick.lock_time < 0.7 * quiet.lock_time
+    assert (quiet.phase_margin, quick.phase_margin) == (75, 70) and quiet.bw <= quick.bw
+    assert quiet.rms_deg < quick.rms_deg < 1.05 * quiet.rms_deg and quick.lock_time < 0.8 * quiet.lock_time
     assert quiet.hump_db <= 1.0 and quick.hump_db <= 1.0 and max(quiet.spur_dbc, quick.spur_dbc) <= -115
     shipped = div.pll("vco")                                       # the netlist carries the quick one, rounded
     assert shipped.bandwidth == pytest.approx(quick.bw, rel=0.02) and shipped.phase_margin == pytest.approx(70, abs=0.01)
@@ -1022,7 +1034,7 @@ def test_optimiser_trades_a_little_noise_for_lock_time_in_the_divider_loop():
     assert "the hump limit costs noise here" in narrow.table() and "compare at a higher frequency" in narrow.table()
     # and when nothing is flat enough, the error says the same
     with pytest.raises(PLLError, match="still has a hump of .* compare at a higher frequency"):
-        optimise_loop_filter(off, max_hump_db=0.01)
+        optimise_loop_filter(off, max_hump_db=0.01, bw_limit=0.01, margins=(50, 60, 70))
 
 
 def test_optimiser_limits_and_choices():
@@ -1040,9 +1052,10 @@ def test_optimiser_limits_and_choices():
         optimise_loop_filter(c, max_spur_dbc=-250)
     with pytest.raises(PLLError, match="no phase-locked loop"):
         optimise_loop_filter(c, "nothing")
-    # with no noise anywhere there is nothing to weigh: the widest loop is the quickest
+    # with no noise anywhere there is nothing to weigh: the quickest lock wins
     quiet = optimise_loop_filter(synth(noise=False, pd=PhaseDetector(icp_ma=1)))
-    assert quiet.bw == pytest.approx(10e3) and quiet.rms_deg == 0
+    assert quiet.rms_deg == 0 and quiet.bw > 5e3
+    assert quiet.lock_time == min(r["lock_time"] for r in quiet.rows if r["ok"] and r.get("lock_time"))
 
 
 def test_optimiser_from_the_command_line_and_the_viewers(capsys):
@@ -1051,7 +1064,7 @@ def test_optimiser_from_the_command_line_and_the_viewers(capsys):
     from hetsim.viewer.analysis import analyse
     assert main(["pll", str(EXAMPLES / "pll_offset_loop.yaml"), "--optimise", "--max-spur", "-110", "--from", "1.03GHz"]) == 0
     out = capsys.readouterr().out
-    assert "loop filter for vco: order 3" in out and "reference spur below -110 dBc" in out and "chosen" in out
+    assert "loop filter for vco: order 2" in out and "reference spur below -110 dBc" in out and "chosen" in out
     m = ViewerModel.from_file(EXAMPLES / "pll_divider_loop.yaml")
     r = analyse(m, {"kind": "pll_opt", "vco": "vco", "max_peaking": "2"})
     assert "peaking up to 2 dB" in r["text"] and [c["id"] for c in r["charts"]] == ["rms", "hump", "spur"]
@@ -1060,7 +1073,169 @@ def test_optimiser_from_the_command_line_and_the_viewers(capsys):
     flat = analyse(m, {"kind": "pll_opt", "max_hump": "1", "max_spur": "-115"})
     assert "noise hump up to 1 dB" in flat["text"] and "phase margin 75°" in flat["text"]
     assert main(["pll", str(EXAMPLES / "pll_offset_loop.yaml"), "--optimise", "--max-hump", "1"]) == 0
-    assert "loop bandwidth 5 MHz, phase margin 85°" in capsys.readouterr().out
+    assert "loop bandwidth 5 MHz, phase margin 70°" in capsys.readouterr().out
     assert main(["pll", str(EXAMPLES / "pll_divider_loop.yaml"), "--optimise", "--max-hump", "1", "--max-spur", "-115",
                  "--noise-slack", "0.05", "--from", "1.03GHz"]) == 0
     assert "loop bandwidth 161 kHz, phase margin 70°" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- a detector that compares once a cycle
+def test_sampled_loop_gain_is_the_sum_over_its_images():
+    """A charge pump puts out one pulse a comparison cycle, so the loop's gain at f has every L(f + m f_pd) added
+    to it. The closed form is checked against that sum, term by term."""
+    p = synth(lf=LoopFilter(order=3, bw="10kHz", phase_margin_deg=55)).pll("vco")
+    assert p.sampled and p.f_pd == pytest.approx(100e3)
+    f = np.array([1e2, 3e3, 1e4, 3.3e4, 4.9e4])
+    m = np.arange(-20000, 20001)
+    brute = np.array([p.open_loop(fi + m * p.f_pd, sampled=False).sum() for fi in f])
+    assert p.open_loop(f) == pytest.approx(brute, rel=1e-9)
+    # the images matter at the loop's corner and not far below it
+    plain = p.open_loop(f, sampled=False)
+    assert abs(p.open_loop(1e2) / plain[0] - 1) < 1e-3 < 0.05 < abs(p.open_loop(1e4) / plain[2] - 1)
+    # the filter was designed for the sampled loop: the bandwidth and margin asked for are the ones it has
+    assert abs(p.open_loop(10e3)[0]) == pytest.approx(1, abs=1e-9)
+    assert math.degrees(cmath.phase(-p.open_loop(10e3)[0])) == pytest.approx(55, abs=1e-6)
+    assert (p.bandwidth, p.phase_margin) == pytest.approx((10e3, 55), rel=1e-6) and not p.out_of_reach
+    assert abs(plain[2]) < 1 and math.degrees(cmath.phase(-plain[2])) > 58     # a continuous loop would have more margin
+    # what the loop does with its reference, and with a line born in its detector
+    lam, img = p.open_loop(3e3)[0], p.open_loop(3e3)[0] - p.open_loop(3e3, sampled=False)[0]
+    assert p.closed_loop(3e3)[0] == pytest.approx((lam - img) / (1 + lam))
+    assert complex(p.error(3e3)) == pytest.approx((1 + img) / (1 + lam))
+    assert p.line_gain(np.array([3e3]))[0] == pytest.approx(1 / (1 + lam))
+    assert p.line_gain(np.array([100e3, 200e3])) == pytest.approx([1, 1])       # at the comparison frequency, untouched
+    assert p.gain_span()[-1] == pytest.approx(50e3)                             # nothing to plot above half of it
+    # a mixer detector is on all the time: its loop is the continuous one
+    q = synth(pd=PhaseDetector(mode="mixer", kd=0.5), lf=LoopFilter(order=3, bw="10kHz", phase_margin_deg=55, r1="10k")).pll("vco")
+    assert not q.sampled and q.open_loop(f) == pytest.approx(q.open_loop(f, sampled=False))
+    assert q.line_gain(f) == pytest.approx(q.error(f)) and q.phase_margin == pytest.approx(55, abs=1e-6)
+
+
+def test_sampling_limits_the_margin_and_the_bandwidth():
+    """Each image takes phase from the loop: a wide loop can't have the margin a narrow one can, and past about a
+    quarter of the comparison frequency there is no loop at all."""
+    p = synth(lf=LoopFilter(order=3, bw="10kHz", phase_margin_deg=85)).pll("vco")
+    assert p.out_of_reach and p.locked and p.phase_margin == pytest.approx(69, abs=0.5)
+    assert len(p.warnings) == 2 and "can't give 10 kHz with 85° of margin to a loop comparing at 100 kHz" in p.warnings[0]
+    assert "it comes to 10.3 kHz and 69°" in p.warnings[0] and "over a tenth of the comparison frequency" in p.warnings[1]
+    narrow = synth(lf=LoopFilter(order=3, bw="1kHz", phase_margin_deg=85)).pll("vco")       # a hundredth: no trouble
+    assert not narrow.out_of_reach and narrow.phase_margin == pytest.approx(85, abs=1e-6) and not narrow.warnings
+    ok = synth(lf=LoopFilter(order=2, bw="20kHz", phase_margin_deg=50)).pll("vco")
+    assert ok.locked and (ok.bandwidth, ok.phase_margin) == pytest.approx((20e3, 50), rel=1e-6)
+    wide = synth(lf=LoopFilter(order=2, bw="30kHz", phase_margin_deg=50))
+    p = wide.pll("vco")
+    assert not p.locked and "gain is still above one at half the comparison frequency 100 kHz" in p.reason
+    assert p.bandwidth == pytest.approx(50e3) and p.phase_margin == 0
+    # the same filter behind a detector that is on all the time holds its loop
+    wide.replace("pd", PhaseDetector(mode="mixer", kd=0.5))
+    wide.replace("lf", LoopFilter(order=2, bw="30kHz", phase_margin_deg=50, r1="10k"))
+    assert wide.pll("vco").locked and wide.pll("vco").phase_margin == pytest.approx(50, abs=1e-6)
+
+
+# ---------------------------------------------------------------- the filter as resistors and capacitors
+@pytest.mark.parametrize("order", [1, 2, 3, 4])
+def test_designed_filter_as_a_passive_network(order):
+    """Every order of designed filter lists the network that realises it: built from those parts, it is the same loop."""
+    c = synth(lf=LoopFilter(order=order, bw="5kHz", phase_margin_deg=50))
+    p, parts = c.pll("vco"), c["lf"].components()
+    assert list(parts) == (["r2", "c2"] if order == 1 else ["c1", "r2", "c2", "r3", "c3", "r4", "c4"][:2 * order - 1])
+    assert all(v > 0 for v in parts.values()) and "passive network: " + ("R2" if order == 1 else "C1") in p.filter_text
+    built = synth(lf=LoopFilter(order=order, **parts)).pll("vco")
+    f = np.geomspace(10, 4e4, 40)
+    assert built.open_loop(f) == pytest.approx(p.open_loop(f), rel=1e-9)
+    assert (built.bandwidth, built.phase_margin) == pytest.approx((5e3, 50), rel=1e-9)
+    if order >= 3:                         # the last capacitor is the one the VCO's own input adds to: not a tiny one
+        assert parts[f"c{order}"] > 0.1 * parts["c1"]
+
+
+def test_passive_network_limits():
+    from hetsim.blocks.pll import passive_network
+    assert passive_network(1, 2.0, 1e-3, []) == pytest.approx({"r2": 2e-3, "c2": 0.5})
+    assert passive_network(3, 1e-6, 1e-4, [1e5, 1e5]) is None      # two poles in one place: no ladder of R and C has them
+    c = synth(lf=LoopFilter(order=4, bw="5kHz", pole_ratio=1))
+    p = c.pll("vco")
+    assert c["lf"].components() == {} and p.locked and p.phase_margin == pytest.approx(50, abs=1e-6)
+    assert "no passive network" in p.filter_text and "(pole_ratio 1); 0.2 to 0.6 gives a practical one" in p.filter_text
+    assert LoopFilter(order=3, bw="5kHz").pole_ratio == 0.3         # the default has one
+    # a loop this wide behind a third pole wants less capacitance than a board trace has
+    off, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    assert not off.pll("vco").warnings
+    off.replace("lf", LoopFilter(order=3, bw="5MHz", phase_margin_deg=70))
+    assert any("passive network needs C3" in w and "below 1 pF" in w for w in off.pll("vco").warnings)
+
+
+# ---------------------------------------------------------------- noise from the filter's resistors and the dividers
+def test_loop_filter_resistors_add_noise():
+    """4kT Re(Z) at the filter's output, where Z is what the VCO's tuning pin sees with the pump off; the VCO turns
+    it into phase like any other voltage there, and the loop takes it out as it does the VCO's own noise."""
+    from hetsim.blocks.pll import K_BOLTZMANN, T0_KELVIN
+    c = synth()
+    p, lf = c.pll("vco"), c["lf"]
+    parts = lf.components()
+    f = np.array([10.0, 1e3, 1e5, 1e7])
+    w = 2j * np.pi * f
+    zs = 1 / (w * parts["c1"] + 1 / (parts["r2"] + 1 / (w * parts["c2"])))
+    z = 1 / (w * parts["c3"] + 1 / (parts["r3"] + zs))
+    assert lf.output_impedance(f) == pytest.approx(z, rel=1e-12)
+    assert lf.noise_voltage(f) == pytest.approx(4 * K_BOLTZMANN * T0_KELVIN * z.real, rel=1e-12)
+    assert lf.noise_voltage(np.array([10.0]))[0] == pytest.approx(4 * K_BOLTZMANN * T0_KELVIN * (parts["r2"] + parts["r3"]) *
+                                                                  (parts["c2"] / (parts["c1"] + parts["c2"] + parts["c3"])) ** 2, rel=0.01)
+    assert list(p.noise) == ["reference", "vco", "filter", "total"]
+    off = p.offsets
+    want = 10 * np.log10(lf.noise_voltage(off) * (p.kv / off) ** 2 / 2) + 20 * np.log10(abs(p.error(off)))
+    assert p.noise["filter"] == pytest.approx(want, abs=1e-9)
+    assert p.phase_noise(1e4, "filter") == pytest.approx(-101.7, abs=0.2) and "filter" in p.noise_table().splitlines()[0]
+    quiet = synth(lf=LoopFilter(order=3, bw="5kHz", phase_margin_deg=50, resistor_noise=False)).pll("vco")
+    assert "filter" not in quiet.noise and quiet.open_loop(off) == pytest.approx(p.open_loop(off))
+    assert 0.3 < p.phase_noise(1e4) - quiet.phase_noise(1e4) < 0.7 and quiet.integrated_noise()[0] < p.integrated_noise()[0]
+    # more pump current means smaller resistors for the same loop: the noise falls 3 dB for each doubling
+    more = synth(pd=PhaseDetector(icp_ma=4, leakage_na=10)).pll("vco")
+    assert more.phase_noise(1e4, "filter") - p.phase_noise(1e4, "filter") == pytest.approx(-10 * math.log10(4), abs=0.01)
+    # a filter with no network has no resistors to count
+    assert "filter" not in synth(lf=LoopFilter(order=3, bw="5kHz", pole_ratio=1)).pll("vco").noise
+
+
+def test_divider_noise_floor():
+    """A divider's output has a floor of its own. At the detector it is one more input: the loop multiplies it by N
+    inside its bandwidth, whichever side it came in on."""
+    def loop(fb=None, ref=None, **kw):
+        c = synth(**kw)
+        c.replace("ndiv", Divider(n=1107, floor_dbc_hz=fb))
+        c.replace("rdiv", Divider(n=100, floor_dbc_hz=ref))
+        return c.pll("vco")
+    assert "divider" not in loop().noise
+    a, b, both = loop(fb=-150), loop(ref=-150), loop(fb=-150, ref=-150)
+    assert list(a.noise) == ["reference", "divider", "vco", "filter", "total"]
+    inside = -150 + 20 * math.log10(1107)
+    assert a.phase_noise(100, "divider") == pytest.approx(inside, abs=0.05)
+    assert b.phase_noise(100, "divider") == pytest.approx(a.phase_noise(100, "divider"), abs=1e-9)
+    assert both.phase_noise(100, "divider") - a.phase_noise(100, "divider") == pytest.approx(10 * math.log10(2), abs=1e-9)
+    f = a.offsets
+    assert a.noise["divider"] == pytest.approx(inside + 20 * np.log10(abs(a.closed_loop(f))), abs=1e-9)
+    assert a.phase_noise(1e6, "divider") < inside - 60 and a.integrated_noise()[0] > loop().integrated_noise()[0]
+    # a divider's floor is divided by whatever divides after it
+    c = synth()
+    c.replace("ndiv", Divider(n=9, floor_dbc_hz=-150))
+    c.add("ndiv2", Divider(n=123))
+    c.disconnect("ndiv")
+    c.connect("ndiv", "ndiv2")
+    c.connect("ndiv2", "pd.fb")
+    p = c.pll("vco")
+    assert p.n == pytest.approx(1107) and p.phase_noise(100, "divider") == pytest.approx(inside - 20 * math.log10(123), abs=0.05)
+
+
+def test_viewer_knows_the_noise_parameters():
+    from hetsim.viewer import ViewerModel, describe
+    c = synth(lf=LoopFilter(order=3, bw="5kHz", resistor_noise=False))
+    c.replace("ndiv", Divider(n=1107, floor_dbc_hz=-150))
+    m = ViewerModel.from_circuit(c)
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(m.base)}
+    assert g["lf"]["resistor_noise"]["kind"] == "bool" and g["lf"]["resistor_noise"]["value"] is False
+    assert g["lf"]["pole_ratio"]["value"] == 0.3 and g["lf"]["pole_ratio"]["when"] == {"order": [3, 4]}
+    assert g["ndiv"]["floor_dbc_hz"]["enabled"] and g["ndiv"]["floor_dbc_hz"]["value"] == -150
+    assert g["ndiv"]["floor_dbc_hz"]["unit"] == "dBc/Hz" and not g["rdiv"]["floor_dbc_hz"]["enabled"]
+    assert m.base["blocks"]["lf"]["resistor_noise"] is False and "floor_dbc_hz" not in m.base["blocks"]["rdiv"]
+    # the header's phase-noise switch turns both off with the rest
+    on = m.simulate({"probe": "vco.out", "solver": "tone", "rbw": 1e3, "params": {"lf": {"resistor_noise": True}}})
+    off = m.simulate({"probe": "vco.out", "solver": "tone", "rbw": 1e3, "params": {"lf": {"resistor_noise": True}},
+                      "phase_noise": False})
+    assert on["has_pn"] and on.get("skirts") and not off.get("skirts")

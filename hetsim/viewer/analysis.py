@@ -159,7 +159,7 @@ def _pll(c, req: dict) -> dict:
                           [("Tuning voltage", tr.vtune.tolist())], "Tuning voltage (V)"),
                    _chart("perr", f"{name}: phase error at {p.detector} while locking", t, f"Time ({tu})", "", "deg",
                           [("Phase error", np.degrees(tr.phase_error).tolist())], "Phase error (deg)")]
-        f = np.geomspace(p.bandwidth / 100, p.bandwidth * 100, 161)
+        f = p.gain_span(161)
         ol, cl = p.open_loop(f), p.closed_loop(f)
         charts += [_chart("gain", f"{name}: loop gain", f.tolist(), "Frequency", "Hz", "dB",
                           [("Open loop", 20 * np.log10(np.abs(ol))), ("Closed loop", 20 * np.log10(np.abs(cl)))],

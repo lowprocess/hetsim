@@ -33,8 +33,8 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `Load` | `load` | Termination |
 | `VCO` | `vco` | Tuned oscillator: `f0`, `kvco`, range, harmonics, phase noise, FM from its `tune` port |
 | `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple, a noise floor, pump mismatch, on time and dead zone |
-| `LoopFilter` | `loop_filter` | Order 1 to 4, designed from bandwidth and phase margin or given by components |
-| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8`. Fractional n with a MASH modulator (`sd_order`) |
+| `LoopFilter` | `loop_filter` | Order 1 to 4, designed from bandwidth and phase margin or given by components. `components()` is a designed filter's passive network, `noise_voltage(f)` its resistors' noise at the tuning pin (`resistor_noise=False` leaves it out) |
+| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8`. Fractional n with a MASH modulator (`sd_order`). `floor_dbc_hz` is its output's phase-noise floor |
 | `Multiplier` | `multiplier` | Frequency × n, conversion loss or fixed output, other harmonics |
 | `CombGenerator` | `comb` | Every harmonic, with a slope or a pulse-width envelope |
 | `Detector`, `XYPlot` | `detector`, `xyplot` | Power reading and X/Y display, for the desktop app (import from `hetsim.blocks`) |
@@ -54,11 +54,14 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `Result.plls`, `TDResult.plls` | `{VCO name: PLL}` for the loops in the circuit |
 | `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |
 | `PLL.kappa`, `tau0`, `modulator`, `offset`, `feedback` | The detector's gain and standing offset with a real pump, the fractional-N modulator, and an offset loop's feedback |
-| `PLL.open_loop(f)`, `closed_loop(f)`, `error(f)` | The loop's gain, lowpass and highpass |
+| `PLL.open_loop(f)`, `closed_loop(f)`, `error(f)` | The loop's gain, lowpass and highpass. With a charge-pump detector (`PLL.sampled`) the gain includes its images at multiples of the comparison frequency; `open_loop(f, sampled=False)` leaves them out |
+| `PLL.line_gain(f)` | What the loop leaves of a line its own detector makes: 1 / (1 + loop gain), and all of it at multiples of the comparison frequency |
+| `PLL.out_of_reach` | True when the detector's sampling can't give the designed filter's bandwidth and margin; the warning says what it comes to |
 | `PLL.peaking` | How far the closed loop and the error response rise at the loop's corner, dB |
+| `passive_network(order, k, t2, poles)` | The resistors and capacitors behind a charge pump that make gain k, a zero at 1/t2 and those poles, or `None` when no passive network has them (`hetsim.blocks.pll`) |
 | `PLL.noise_hump` | How far the phase noise climbs back up as the offset grows, dB; 0 for a profile that only falls |
 | `optimise_loop_filter(circuit, vco, ...)` | `LoopChoice`: the bandwidth and phase margin with the least phase noise and quickest lock within limits on peaking, spurs and noise hump (`max_peaking_db`, `max_spur_dbc`, `max_hump_db`, `noise_slack`); `.table()`, `.apply(circuit)`, `.hump_cost()` |
-| `PLL.spurs()`, `noise`, `phase_noise(offset)`, `integrated_noise()` | Reference spurs and phase noise by contribution |
+| `PLL.spurs()`, `noise`, `phase_noise(offset)`, `integrated_noise()` | Reference spurs and phase noise by contribution: `reference`, `detector`, `divider`, `vco`, `filter` (the loop filter's resistors), `modulator`, `offset` |
 | `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips`, `overshoot` |
 | `PLL.summary()`, `noise_table()` | Text output |
 

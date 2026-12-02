@@ -127,12 +127,13 @@ class VCO(Block):
 
     def fm_gain(self, f):
         """Phase deviation (rad, complex) per volt at `tune`, at modulating frequencies f: kvco / (j f),
-        less what a locked loop takes back."""
+        less what a locked loop takes back. In a loop the tones on the tuning line are taken to be the
+        detector's own (its ripple, a fractional-N pattern): see PLL.line_gain."""
         f = np.asarray(f, float)
         with np.errstate(divide="ignore", invalid="ignore"):
             g = np.where(f > 0, self.kv / (1j * f), 0.0)
         if self.pll is not None and self.pll.locked:
-            g = g * self.pll.error(f)
+            g = g * self.pll.line_gain(f).reshape(np.shape(f))
         return g
 
     def _emit(self, incident, ctx, phase0: float) -> Spectrum:
@@ -325,6 +326,79 @@ def ladder_zpk(order: int, c: dict) -> tuple[np.ndarray, np.ndarray, float]:
     return np.array([-w0]), poles, float(k)
 
 
+def passive_network(order: int, k: float, t2: float, poles: list[float]) -> dict | None:
+    """The passive charge-pump filter with the transimpedance k (1 + s T2) / (s prod(1 + s Ti)): C1 across the
+    input, R2 + C2 across it, then the R3-C3 and R4-C4 sections. None when there isn't one.
+
+    Orders 1 and 2 have one answer. Orders 3 and 4 have a family of them, one and two parameters wide, and the
+    one given has the largest last capacitor, the one the VCO's own input capacitance adds to. A network of
+    resistors and capacitors can't put two poles on the same frequency: as the poles close up the last sections
+    turn into megohms and femtofarads, and equal poles have no network at all."""
+    q0 = 1.0 / k                                             # the total capacitance
+    ts = sorted(poles, reverse=True)
+    if order == 1:                                           # k T2 (s + 1/T2) / s = R2 + 1 / (s C2)
+        return {"r2": k * t2, "c2": q0}
+    if order == 2:                                           # (1 + s T2) / (s Ctot (1 + s T1))
+        c1 = q0 * ts[0] / t2
+        return {"c1": c1, "r2": t2 / (q0 - c1), "c2": q0 - c1} if c1 < q0 else None
+    if min(ts) <= 0 or max(a / b for a, b in zip(ts, ts[1:])) < 1 + 1e-9:
+        return None
+    if order == 3:
+        # the denominator s (A0 + A1 s + A2 s^2); the root of dC3/dC1 = 0 gives the largest C3
+        a1, a2 = q0 * (ts[0] + ts[1]), q0 * ts[0] * ts[1]
+        disc = 1 + (t2 / a2) * (t2 * q0 - a1)
+        if disc < 0:
+            return None
+        c1 = (a2 / t2 ** 2) * (1 + math.sqrt(disc))
+        c3 = (-t2 ** 2 * c1 ** 2 + t2 * a1 * c1 - a2 * q0) / (t2 ** 2 * c1 - a2)
+        c2 = q0 - c1 - c3
+        out = {"c1": c1, "r2": t2 / c2, "c2": c2, "r3": a2 / (c1 * c3 * t2), "c3": c3}
+        return out if all(v > 0 and math.isfinite(v) for v in out.values()) else None
+    # order 4. With g0 = C3 + C4 and a2 = R3 C3 R4 C4 chosen, the rest follows in closed form: the denominator
+    #   s Q(s),  Q = (C1 + C2 + C1 T2 s)(1 + a1 s + a2 s^2) + (g0 + g1 s)(1 + T2 s),  a1 = R3 g0 + R4 C4,  g1 = C3 R4 C4
+    # matched to q0 (1 + s T1)(1 + s T3)(1 + s T4), is linear in a1 and g1. The two are then searched for the
+    # largest C4 among the networks whose every part is positive.
+    q1 = q0 * (ts[0] + ts[1] + ts[2])
+    q2 = q0 * (ts[0] * ts[1] + ts[0] * ts[2] + ts[1] * ts[2])
+    q3 = q0 * ts[0] * ts[1] * ts[2]
+
+    def family(g0, a2):
+        with np.errstate(all="ignore"):
+            c1 = q3 / (t2 * a2)
+            tot = q0 - g0
+            b1, b2 = q1 - c1 * t2 - g0 * t2, q2 - tot * a2
+            det = (tot - c1) * t2
+            a1, g1 = (b1 * t2 - b2) / det, (tot * b2 - c1 * t2 * b1) / det
+            r3 = a2 / g1
+            tau4 = a1 - r3 * g0
+            c3 = g1 / tau4
+            c4 = g0 - c3
+            c2 = tot - c1
+            parts = {"c1": c1, "r2": t2 / c2, "c2": c2, "r3": r3, "c3": c3, "r4": tau4 / c4, "c4": c4}
+            good = np.all([np.isfinite(v) & (v > 0) for v in np.broadcast_arrays(*parts.values())], axis=0)
+        return parts, good
+
+    lo_g, hi_g, lo_a, hi_a = math.log(q0 * 1e-9), math.log(q0), math.log(ts[1] * ts[2] * 1e-6), math.log(ts[0] ** 2 * 1e3)
+    best = None
+    for _ in range(6):                                       # a coarse search, then closer in around the best
+        g = np.exp(np.linspace(lo_g, hi_g, 121))[:, None]
+        a = np.exp(np.linspace(lo_a, hi_a, 121))[None, :]
+        parts, good = family(g, a)
+        if not good.any():
+            break
+        score = np.where(good, np.broadcast_to(parts["c4"], good.shape), -1.0)
+        i, j = np.unravel_index(int(np.argmax(score)), score.shape)
+        best = {name: float(np.broadcast_to(v, good.shape)[i, j]) for name, v in parts.items()}
+        dg, da = (hi_g - lo_g) / 12, (hi_a - lo_a) / 12
+        lo_g, hi_g = math.log(g[i, 0]) - dg, min(math.log(g[i, 0]) + dg, math.log(q0))
+        lo_a, hi_a = math.log(a[0, j]) - da, math.log(a[0, j]) + da
+    return best
+
+
+K_BOLTZMANN = 1.380649e-23
+T0_KELVIN = 290.0
+
+
 @register("loop_filter")
 class LoopFilter(TwoPort):
     """A PLL's loop filter: an integrator, a zero for stability, and `order` - 1 further poles.
@@ -336,8 +410,12 @@ class LoopFilter(TwoPort):
         bw, phase_margin_deg   the loop it should make: the open-loop bandwidth (unity-gain frequency)
                                and phase margin. The filter is designed for the loop it sits in, with
                                the phase peak at the crossover, and follows when the loop's gain
-                               changes (another divide ratio, pump current or kvco).
-                               pole_ratio spaces the extra poles of orders 3 and 4: T3 = pole_ratio * T1.
+                               changes (another divide ratio, pump current or kvco). With a detector
+                               that compares once a cycle the loop is the sampled one, so the
+                               bandwidth and margin asked for are what that loop has.
+                               pole_ratio spaces the extra poles of orders 3 and 4: T3 = pole_ratio * T1
+                               (default 0.3). Behind a charge pump the filter has a passive network,
+                               which components() gives; equal poles (pole_ratio 1) have none.
         c1, r2, c2, r3, c3, r4, c4   a real passive charge-pump filter: C1 across the input, R2 + C2
                                across it, then the R3-C3 and R4-C4 sections ('4.7nF', '1.2k'). Order 1
                                is R2 + C2 alone. The bandwidth and margin are then whatever these give.
@@ -345,13 +423,18 @@ class LoopFilter(TwoPort):
 
     A charge pump drives it with a current, so H is a transimpedance; a mixer-type detector drives it
     with a voltage.
+
+    Its resistors' thermal noise goes onto the tuning line and from there to the VCO, as the loop's 'filter'
+    noise, wherever the network is known: components given, or a designed filter behind a charge pump.
+    resistor_noise: false leaves it out.
     """
     td_linear = True
 
-    def __init__(self, order=2, bw=None, phase_margin_deg=50.0, pole_ratio=1.0, c1=None, r2=None, c2=None,
-                 r3=None, c3=None, r4=None, c4=None, r1=None, vswr=None):
+    def __init__(self, order=2, bw=None, phase_margin_deg=50.0, pole_ratio=0.3, c1=None, r2=None, c2=None,
+                 r3=None, c3=None, r4=None, c4=None, r1=None, resistor_noise=True, vswr=None):
         super().__init__(order=order, bw=bw, phase_margin_deg=phase_margin_deg, pole_ratio=pole_ratio, c1=c1, r2=r2,
-                         c2=c2, r3=r3, c3=c3, r4=r4, c4=c4, r1=r1, vswr=vswr)
+                         c2=c2, r3=r3, c3=c3, r4=r4, c4=c4, r1=r1, resistor_noise=resistor_noise, vswr=vswr)
+        self.resistor_noise = bool(resistor_noise)
         self.order = _whole(order, "loop filter order")
         if self.order > 4:
             raise ValueError("loop filter order is 1 to 4")
@@ -382,16 +465,17 @@ class LoopFilter(TwoPort):
             self.current = self.r1 is None       # driven by a current: H is a transimpedance
         self.signature = None
 
-    def configure(self, loop_gain: float | None, current: bool) -> None:
+    def configure(self, loop_gain: float | None, current: bool, bw: float | None = None, pm: float | None = None) -> None:
         """Design for the loop: loop_gain is K in L(s) = K H(s) / s (detector gain x 2 pi kvco / N).
-        None undoes it (the filter isn't in a loop)."""
+        None undoes it (the filter isn't in a loop). bw and pm stand in for the filter's own when the loop
+        needs L aimed a little off them to land on them (a detector that samples; see hetsim.pll)."""
         if not self.designed:
             return
         if loop_gain is None:
             self.zpk = None
         else:
-            wc = 2 * math.pi * self.bw
-            x2, xs = design_time_constants(self.order, self.pm, self.pole_ratio)
+            wc = 2 * math.pi * (self.bw if bw is None else bw)
+            x2, xs = design_time_constants(self.order, self.pm if pm is None else pm, self.pole_ratio)
             mag = math.hypot(1.0, x2) / math.prod(math.hypot(1.0, x) for x in xs)   # |H| k^-1 wc at the crossover
             k = wc * wc / (loop_gain * mag)
             # k (1 + s T2) / (s prod(1 + s Ti))  ->  zpk gain k T2 / prod(Ti)
@@ -430,20 +514,50 @@ class LoopFilter(TwoPort):
         return (-1.0 / z[0].real if len(z) else None), sorted((-1.0 / x.real for x in p if abs(x) > 0), reverse=True)
 
     def components(self) -> dict:
-        """Component values: as given, or for a designed filter of order 1 or 2 driven by a charge pump,
-        the passive network that realises it. Empty when there is no simple answer."""
+        """Component values: as given, or for a designed filter driven by a charge pump, the passive network
+        that realises it (see passive_network). Empty when there is none: a designed filter driven by a
+        voltage, whose active network depends on a resistor of the designer's choosing, or one with equal
+        poles."""
         if not self.designed:
             return {**self.parts, **({"r1": self.r1} if self.r1 else {})}
-        if self.zpk is None or not self.current or self.order > 2:
+        if self.zpk is None or not self.current:
             return {}
-        z, p, k = self.zpk
-        t2 = -1.0 / z[0].real
-        if self.order == 1:                      # k T2 (s + 1/T2) / s = R2 + 1 / (s C2)
-            return {"r2": k, "c2": t2 / k}
-        t1 = -1.0 / p[np.argmax(np.abs(p))].real
-        ctot = t2 / (k * t1)                     # H = (1 + s T2) / (s Ctot (1 + s T1))
-        c1 = ctot * t1 / t2
-        return {"c1": c1, "c2": ctot - c1, "r2": t2 / (ctot - c1)}
+        key = self.sig()
+        if getattr(self, "_network_key", None) != key:
+            t2, poles = self.time_constants()
+            # zpk gain k T2 / prod(Ti)  ->  k
+            self._network = passive_network(self.order, self.zpk[2] * math.prod(poles or [1.0]) / t2, t2, poles) or {}
+            self._network_key = key
+        return dict(self._network)
+
+    def output_impedance(self, f):
+        """Impedance looking back into the filter's output with its input open, as a charge pump leaves it; None
+        when the network isn't known."""
+        c = self.components() if self.designed else self.parts
+        if not c or "r2" not in c or "c2" not in c:
+            return None
+        s = 2j * math.pi * np.atleast_1d(np.asarray(f, float))
+        z = c["r2"] + 1.0 / (s * c["c2"])
+        if self.order >= 2:
+            z = 1.0 / (s * c["c1"] + 1.0 / z)
+        for r, cap in (("r3", "c3"), ("r4", "c4"))[:max(self.order - 2, 0)]:
+            z = 1.0 / (s * c[cap] + 1.0 / (c[r] + z))
+        return z
+
+    def noise_voltage(self, f):
+        """Thermal noise of the filter's resistors at its output, V^2/Hz, at 290 K: 4 k T times the real part of
+        the output impedance, which is all of them at once, each through the network to the output. An active
+        filter's input resistor r1 adds its noise current through the filter. None when the network isn't
+        known or resistor_noise is off."""
+        if not self.resistor_noise:
+            return None
+        z = self.output_impedance(f)
+        if z is None:
+            return None
+        sv = 4 * K_BOLTZMANN * T0_KELVIN * z.real
+        if self.r1:
+            sv = sv + 4 * K_BOLTZMANN * T0_KELVIN * self.r1 * np.abs(self.response(f)) ** 2
+        return sv
 
     def s21_c(self, f):
         return self.response(f) / (Z0 if self.current else 1.0)
@@ -563,15 +677,20 @@ class Divider(_PhaseScaler):
         power_dbm      output level of the fundamental
         duty           duty cycle of the output: 0.5 has odd harmonics only
         max_harmonic   highest output harmonic generated; 1 gives a sine
+        floor_dbc_hz   the divider's own phase noise at its output, flat, dBc/Hz (-150 to -165 is usual).
+                       Counted where the divider is in a loop's reference or feedback path, as the
+                       loop's 'divider' noise; unset, the divider adds none
 
     The output is labelled as a fraction of the input: VCO through a divide-by-8 is 'VCO/8'. Other
     tones near the clock are its phase-modulation sidebands and are divided with it: they stay at the
     same offset, 20 log(n) lower.
     """
 
-    def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, sd_order=None, modulus=None, vswr=None):
+    def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, sd_order=None, modulus=None, floor_dbc_hz=None,
+                 vswr=None):
         super().__init__(n=n, power_dbm=power_dbm, duty=duty, max_harmonic=max_harmonic, sd_order=sd_order,
-                         modulus=modulus, vswr=vswr)
+                         modulus=modulus, floor_dbc_hz=floor_dbc_hz, vswr=vswr)
+        self.floor = parse_db(floor_dbc_hz) if floor_dbc_hz is not None else None
         try:
             self.n = Fraction(str(n)).limit_denominator(1 << 20)
         except (ValueError, ZeroDivisionError):

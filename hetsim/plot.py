@@ -8,6 +8,9 @@ import numpy as np
 # reference palette (light): categorical slots 1-3, text and surface
 C1, C2, C3 = "#2a78d6", "#eb6834", "#1baf7a"
 INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
+# a loop's noise contributions keep their colour from plot to plot
+NOISE_COLOURS = {"reference": C2, "detector": C3, "vco": INK2, "modulator": "#6a4ce2", "filter": "#f2a600",
+                 "divider": "#ee7fac"}
 
 
 def _ax(ax, figsize=(10, 4.5)):
@@ -217,7 +220,7 @@ def plot_pll(pll, transient=None, title=None):
         ax.set_title("no lock transient: " + (pll.reason or "no loop"), fontsize=10, color=INK, loc="left")
     ax = _ax(axes[1])
     if pll.bandwidth:
-        f = np.geomspace(pll.bandwidth / 100, pll.bandwidth * 100, 300)
+        f = pll.gain_span()
         ax.semilogx(f, 20 * np.log10(np.abs(pll.open_loop(f))), color=C1, linewidth=1.6, label="open loop")
         ax.semilogx(f, 20 * np.log10(np.abs(pll.closed_loop(f))), color=C2, linewidth=1.6, label="closed loop")
         ax.axvline(pll.bandwidth, color=INK2, linewidth=0.8, linestyle=":")
@@ -229,8 +232,10 @@ def plot_pll(pll, transient=None, title=None):
     ax.set_ylabel("gain (dB)", color=INK2)
     ax = _ax(axes[2])
     if pll.noise.get("total") is not None:
-        for (k, y), col in zip(((k, v) for k, v in pll.noise.items() if k != "total"), (C2, C3, INK2)):
-            ax.semilogx(pll.offsets, y, color=col, linewidth=1.2, label=k)
+        spare = iter(("#008a17", "#257de0"))                  # an offset loop's other oscillators
+        for k, y in pll.noise.items():
+            if k != "total":
+                ax.semilogx(pll.offsets, y, color=NOISE_COLOURS.get(k) or next(spare, INK2), linewidth=1.2, label=k)
         ax.semilogx(pll.offsets, pll.noise["total"], color=C1, linewidth=2, label="total")
         lo = float(np.min(pll.noise["total"]))
         ax.set_ylim(lo - 10, float(np.max(pll.noise["total"])) + 10)

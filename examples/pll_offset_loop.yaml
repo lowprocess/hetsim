@@ -18,11 +18,15 @@ blocks:
     type: source
     tones:
       - {name: OFS, freq: 1GHz, power: 7, phase_noise: [[100Hz, -85], [1kHz, -115], [10kHz, -138], [100kHz, -152], [1MHz, -160], [10MHz, -162]]}
-  pfd:   {type: phase_detector, mode: pfd, icp_ma: 1, leakage_na: 5, noise_floor_dbc_hz: -225}
+  # 5 mA of pump current keeps the loop filter's impedance low: its resistors' noise and the leakage's spur both
+  # fall as the current rises
+  pfd:   {type: phase_detector, mode: pfd, icp_ma: 5, leakage_na: 5, noise_floor_dbc_hz: -225}
   x5:    {type: multiplier, n: 5, conversion_loss_db: 0}        # the reference at 50 MHz, to meet the difference
-  # chosen by `--optimise --max-hump 1`: with so little noise inside the loop it wants all the bandwidth it
-  # can have, and 85 degrees of margin leaves it next to no peaking to put a hump back at the corner
-  lf:    {type: loop_filter, order: 3, bw: 5MHz, phase_margin_deg: 85}
+  # chosen by `--optimise --max-hump 1`: with so little noise inside the loop it wants all the bandwidth it can have.
+  # 70 degrees is as much margin as a loop this wide can have from a detector comparing once a cycle, and enough to
+  # leave its corner flat. Order 2, because a third pole would sit far above the comparison frequency doing nothing,
+  # on a capacitor under 1 pF. The network: C1 4 pF, R2 306 ohms, C2 2.9 nF
+  lf:    {type: loop_filter, order: 2, bw: 5MHz, phase_margin_deg: 70}
   vco:
     type: vco
     name: LO

@@ -38,7 +38,7 @@ def fractional_n(n="48.2517", order=3, **pump):
     c.add("ref", Source(tones=[{"name": "REF", "freq": "50MHz", "power": 0,
                                 "phase_noise": [["100Hz", -120], ["1kHz", -145], ["10kHz", -155], ["1MHz", -160]]}]))
     c.add("pfd", PhaseDetector(mode="pfd", icp_ma=2.5, noise_floor_dbc_hz=-225, **pump))
-    c.add("lf", LoopFilter(order=4, bw="100kHz", phase_margin_deg=50, pole_ratio=0.6))
+    c.add("lf", LoopFilter(order=4, bw="100kHz", phase_margin_deg=50))
     c.add("vco", VCO(f0="2.4GHz", kvco="60MHz", fmin="2.3GHz", fmax="2.6GHz", power_dbm=5, name="LO",
                      phase_noise=[["10kHz", -85], ["100kHz", -110], ["1MHz", -132], ["10MHz", -152], ["100MHz", -160]]))
     c.add("split", Splitter())
