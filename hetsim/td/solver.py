@@ -158,8 +158,7 @@ class TDContext:
 
 PRECISION_FLOOR = 1e-3     # with tol 1e-12, a change 1e-15 of the largest wave is rounding
 RUNAWAY_VOLTS = 1e3        # RMS: no real wave gets here (over 70 dBm)
-RUNAWAY = "waves kept growing, so the solve stopped and these levels mean nothing: products gain on each pass. A mixer " \
-          "with reflective filters on both ports does this: put a pad of about 6 dB on one side, or give one filter a plain vswr"
+RUNAWAY = "waves kept growing, so the solve stopped and these levels mean nothing: products gain on each pass. "
 
 
 def _factorise(circuit, ops, f, index, chunk=20000):
@@ -340,12 +339,15 @@ def simulate_td(circuit: Circuit, settings: Settings | None = None, td=None, **t
     if reflecting:
         incident, outgoing, it, converged, loop = _solve_reflecting(circuit, plan, tds, models, ctxs, all_ports, zero)
         if not converged and max(np.linalg.norm(w) for w in outgoing.values()) > RUNAWAY_VOLTS * math.sqrt(plan.n):
-            warnings.setdefault("<solver>", []).append(RUNAWAY)
+            from ..blocks.mixer import settle_hint
+            warnings.setdefault("<solver>", []).append(RUNAWAY + settle_hint(circuit))
         if loop >= 1.0:
             warnings.setdefault("<solver>", []).append(f"a feedback loop has gain {loop:.2f} at some frequency: "
                                                        "no steady state, these levels mean nothing")
     if not converged:
-        warnings.setdefault("<solver>", []).append(f"did not converge in {tds.max_iter} iterations")
+        from ..blocks.mixer import settle_hint
+        warnings.setdefault("<solver>", []).append(f"did not converge in {tds.max_iter} iterations"
+                                                   + (f". {settle_hint(circuit)}" if reflecting else ""))
     from ..circuit import settle_warnings
     settle_warnings(circuit, warnings, lambda port: bool(incident[port].any()))
     return TDResult(circuit, plan, tds, incident, outgoing, it, converged, warnings, tone)

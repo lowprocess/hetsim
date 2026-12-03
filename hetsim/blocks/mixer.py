@@ -27,6 +27,14 @@ reverse leakage from later stages comes back out of the RF port).
 The strongest tone arriving at the LO port is taken as the LO; any other tones
 there only leak through the isolation paths. Tones at the same frequency from
 different products are kept separate and summed by power, not phase.
+
+The LO harmonics carry the signs of a switching waveform, as a diode ring's do: the m-th is
+inverted when m is 2 or 3 more than a multiple of 4 (the odd ones as a square wave's, the even
+ones as those of a square wave a little off 50 % duty). Their sum, the waveform the input is
+multiplied by, then stays inside +/-1 for a passive mixer's numbers, so waves that come back
+through it from reflective filters on both ports lose power on each pass and the solve settles.
+`conversion_peak()` gives that sum's peak: above 1 the numbers describe an active mixer. For the
+same reason the IF port's mismatch reflects with the opposite sign to the RF port's.
 """
 from __future__ import annotations
 
@@ -85,6 +93,28 @@ class Mixer(Block):
             raise ValueError(f"max_order must be a whole number >= 2, not {max_order!r}")
         self.max_order = int(max_order) if max_order is not None else None
 
+    @staticmethod
+    def lo_sign(m: int) -> int:
+        """Sign of the m-th LO harmonic in a switching waveform: + + - - from m = 0."""
+        return -1 if abs(m) % 4 in (2, 3) else 1
+
+    def conversion_peak(self) -> float:
+        """Peak of the waveform the input is multiplied by (the n = 1 products), from the table's levels and
+        the switching signs. At most 1 for a passive mixer; above 1 a wave can come back stronger than it went."""
+        terms = [(m, 2 * 10 ** (-(self.cl + dbc) / 20) * self.lo_sign(m))
+                 for (m, n), dbc in self.spur_entries().items() if n == 1 and m]
+        if not terms:
+            return 0.0
+        ph = np.linspace(0, np.pi, 4097)
+        return float(np.abs(sum(a * np.cos(m * ph) for m, a in terms)).max())
+
+    def gamma_c(self, port: str, f):
+        """The IF port reflects with the opposite sign to the RF port. With both in phase, as other blocks' are, the
+        reflections and the conversion together would send back more than arrives: a lossless converting network
+        needs them opposite, and then a passive mixer's numbers stay passive with its port mismatch too."""
+        g = super().gamma_c(port, f)
+        return -g if port == "if" else g
+
     def _side_db(self, c: int) -> float:
         """Gain of a product whose positive-frequency form carries c times the LO. All of it here;
         an I/Q mixer's two branches add or cancel according to c."""
@@ -128,9 +158,11 @@ class Mixer(Block):
                 if m == 0:  # RF harmonic straight through to the output
                     put(vec_comb(t.vec, n, (), 0), n * t.freq, lvl, 0, n * t.phase)
                     continue
-                put(vec_comb(vlo, m, t.vec, n), m * flo + n * t.freq, lvl, m, m * plo + n * t.phase)
+                sign = 0.0 if self.lo_sign(m) > 0 else np.pi
+                put(vec_comb(vlo, m, t.vec, n), m * flo + n * t.freq, lvl, m, m * plo + n * t.phase + sign)
                 diff = m * flo - n * t.freq
-                put(vec_comb(vlo, m, t.vec, -n), diff, lvl, m if diff > 0 else -m, m * plo - n * t.phase, scale=m * flo)
+                put(vec_comb(vlo, m, t.vec, -n), diff, lvl, m if diff > 0 else -m, m * plo - n * t.phase + sign,
+                    scale=m * flo)
         if self.iip3 is not None:
             for t in nonlinear_products(inp, ctx, ip3=self.iip3, harmonics=False):
                 lvl = t.power_dbm - self.cl
@@ -202,7 +234,7 @@ class Mixer(Block):
         for (m, n), dbc in self.spur_entries().items():
             if n != 1 or m == 0:
                 continue
-            g = 10 ** (-(self.cl + dbc) / 20)
+            g = 10 ** (-(self.cl + dbc) / 20) * self.lo_sign(m)
             mf = m * flo
             # f = fi - m*fLO keeps the input's phase; f = m*fLO + fi too; f = m*fLO - fi reverses it
             for fi, c, conj in ((mf + f, -m, False), (f - mf, m, False), (mf - f, m, True)):
@@ -245,6 +277,18 @@ class Mixer(Block):
         if port != "lo" and self.nf is not None and flo is not None:
             return 10 ** ((self.nf - self.cl) / 10)
         return super().noise_target(port, f, flo)
+
+
+def settle_hint(circuit) -> str:
+    """Why waves through a mixer between reflective filters might not die away, for a solver's warning."""
+    lossless = [f"{n} peaks at {b.conversion_peak():.2f}" for n, b in circuit.blocks.items()
+                if type(b) is Mixer and b.conversion_peak() >= 0.99]
+    if lossless:
+        return (f"A mixer that converts without loss does this between reflective filters: the LO waveform "
+                f"{'; '.join(lossless)}, where a passive mixer stays below 1 (a sine LO reaches 1 at 6 dB of conversion "
+                "loss). Give it its spur table or lo_waveform: square, more conversion loss, or a pad of a few dB on one side")
+    return ("A loop through a nonlinear block does this, such as a mixer with reflective filters on both ports: put a pad "
+            "of a few dB on one side, or give one filter a plain vswr")
 
 
 @register("iq_mixer")

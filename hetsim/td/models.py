@@ -243,7 +243,7 @@ def _lo_polynomials(b: Mixer, lo, ctx):
         elif m == 0:
             term = np.full(ctx.n, 2 ** (n - 1) * g / a_ref ** (n - 1))
         else:
-            term = (2 ** n * g / a_ref ** (n - 1)) * cos_m[m]
+            term = (2 ** n * g * b.lo_sign(m) / a_ref ** (n - 1)) * cos_m[m]
         polys[n] = polys[n] + term if n in polys else term
     return polys, c11cos, a3, g2, p_lo, alias
 

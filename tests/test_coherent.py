@@ -581,12 +581,12 @@ def test_reactive_vswr_on_other_blocks_is_an_error():
         Attenuator(loss_db=1, vswr="reactive")
 
 
-def _receiver(pad=None, spurs="dbm_generic"):
+def _receiver(pad=None, spurs="dbm_generic", cl=6):
     """Reactive filters on both ports of a mixer, and if asked, a pad between the mixer and one of them."""
     c = Circuit("both sides")
     c.add("ant", Source(name="RF", freq=100e6, power=-60.0))
     c.add("img", Filter(f1=88e6, f2=108e6, order=5, vswr="reactive"))
-    c.add("mix", Mixer(conversion_loss_db=6, lo_rf_isolation_db=35, lo_if_isolation_db=30, rf_if_isolation_db=25,
+    c.add("mix", Mixer(conversion_loss_db=cl, lo_rf_isolation_db=35, lo_if_isolation_db=30, rf_if_isolation_db=25,
                        spur_table=spurs))
     c.add("lo", Source(name="LO", freq=110.7e6, power=7.0))
     c.add("iff", Filter(f0=10.7e6, bw=200e3, order=4, family="cheby1", vswr="reactive"))
@@ -600,17 +600,35 @@ def _receiver(pad=None, spurs="dbm_generic"):
     return c
 
 
-def test_reactive_on_both_mixer_ports_stops_and_says_why():
+def test_lo_harmonics_have_a_switching_waveforms_signs():
+    assert [Mixer.lo_sign(m) for m in range(8)] == [1, 1, -1, -1, 1, 1, -1, -1]
+    # a diode ring's numbers make a passive conversion; the same levels all in phase would peak at 1.29
+    assert Mixer(conversion_loss_db=6, spur_table="dbm_generic").conversion_peak() == pytest.approx(0.912, abs=0.002)
+    assert Mixer(conversion_loss_db=6, lo_waveform="square").conversion_peak() < 0.95
+    # a sine LO converts without loss at 6 dB, and gains below it: a multiplier, not a passive mixer
+    assert Mixer(conversion_loss_db=6).conversion_peak() == pytest.approx(1.0024, abs=1e-4)
+    assert Mixer().conversion_peak() == pytest.approx(2.0)
+
+
+def test_a_passive_mixer_between_reactive_filters_settles():
     c = _receiver()
     r = c.simulate()
-    assert not r.converged and any("pad" in w for w in r.warnings["<solver>"])
+    assert r.converged and not r.warnings.get("<solver>")
+    assert r["iff.out"].power("LO - RF") == pytest.approx(-66.83, abs=0.01)
     td = c.simulate_td(resolution="1MHz", fmax="600MHz")
-    assert not td.converged and td.iterations < 200 and any("pad" in w for w in td.warnings["<solver>"])
+    assert td.converged and not td.warnings.get("<solver>")
+    # a 3 dB pad ran away before the harmonics had their signs; now it takes its 3 dB off
+    r3 = _receiver(pad=3).simulate()
+    assert r3.converged and r3["iff.out"].power("LO - RF") == pytest.approx(-69.64, abs=0.01)
 
 
-def test_an_ideal_mixer_between_reactive_filters_never_settles_and_says_why():
+def test_a_lossless_mixer_between_reactive_filters_never_settles_and_says_why():
     r = _receiver(spurs=None).simulate(Settings(max_iter=30))
-    assert not r.converged and any("pad" in w for w in r.warnings["<solver>"])
+    assert not r.converged
+    w = " ".join(r.warnings["<solver>"])
+    assert "mix peaks at 1.00" in w and "pad" in w
+    td = _receiver(spurs=None).simulate_td(resolution="1MHz", fmax="600MHz", max_iter=30)
+    assert not td.converged and "mix peaks at 1.00" in " ".join(td.warnings["<solver>"])
 
 
 def test_a_pad_settles_a_mixer_between_reactive_filters():
@@ -620,7 +638,7 @@ def test_a_pad_settles_a_mixer_between_reactive_filters():
 
 
 def test_a_budget_and_a_monte_carlo_on_a_runaway_circuit_say_so():
-    c = _receiver()
+    c = _receiver(spurs=None, cl=3)      # a multiplier with gain: it runs away
     assert "pad" in receiver_budget(c, source="ant", tone="RF", port="iff.out").table()
     mc = monte_carlo(c, runs=3, tolerances={"iff.insertion_loss_db": 0.1}, source="ant", tone="RF", port="iff.out")
     assert mc.failed == 3

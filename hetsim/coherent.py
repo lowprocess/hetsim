@@ -47,6 +47,65 @@ def _loop_gain(a: np.ndarray, samples: int = 128) -> float:
     return float(np.abs(np.linalg.eigvals(a[idx])).max())
 
 
+def _phasors(out, keys):
+    """{(port, vec): complex wave} over the given ports."""
+    return {(k, v): np.sqrt(e[1]) * np.exp(1j * e[2]) for k in keys for v, e in out[k]._t.items()}
+
+
+class _Anderson:
+    """Anderson acceleration of the rounds, once they are slow.
+
+    Waves that come back through a mixer between filters reflecting nearly everything lose only a few
+    percent a round, and tones far up in frequency, where both filters reflect, can take hundreds of rounds
+    to settle. A round maps the waves leaving the ports, x, to new ones, G(x). From the last few rounds this
+    takes the combination whose change G(x) - x is least, and carries on from there. Nothing is accepted
+    on that basis: the ordinary check, G(x) against x, still has to pass.
+    """
+
+    START = 20      # rounds of plain iteration first: most circuits have settled by then
+    DEPTH = 6
+
+    def __init__(self):
+        self.rounds, self.keys, self.pos = 0, [], {}
+        self.xs, self.gs = [], []
+
+    def _vec(self, d):
+        for k in d:
+            if k not in self.pos:
+                self.pos[k] = len(self.keys)
+                self.keys.append(k)
+        v = np.zeros(len(self.keys), complex)
+        for k, w in d.items():
+            v[self.pos[k]] = w
+        return v
+
+    def __call__(self, x: dict, g: dict):
+        """x: the waves this round started from; g: what it made of them. Returns the waves to go on from, or None
+        to take g as it is."""
+        self.rounds += 1
+        if self.rounds < self.START:
+            return None
+        gv, xv = self._vec(g), self._vec(x)
+        self.xs.append(xv)
+        self.gs.append(gv)
+        del self.xs[:-self.DEPTH - 1], self.gs[:-self.DEPTH - 1]
+        n = len(self.keys)
+        xs = [np.pad(v, (0, n - len(v))) for v in self.xs]
+        gs = [np.pad(v, (0, n - len(v))) for v in self.gs]
+        fs = [a - b for a, b in zip(gs, xs)]
+        if len(fs) < 2:
+            return None
+        if np.linalg.norm(fs[-1]) > 2 * np.linalg.norm(fs[-2]):
+            # going the wrong way: start the history again from here
+            self.xs, self.gs = self.xs[-1:], self.gs[-1:]
+            return None
+        df = np.array([fs[i + 1] - fs[i] for i in range(len(fs) - 1)]).T
+        dg = np.array([gs[i + 1] - gs[i] for i in range(len(gs) - 1)]).T
+        gamma = np.linalg.lstsq(df, fs[-1], rcond=1e-10)[0]
+        out = gs[-1] - dg @ gamma
+        return {k: out[i] for i, k in enumerate(self.keys)}
+
+
 def simulate_coherent(circuit, st):
     from .circuit import Result
     warnings: dict[str, list[str]] = {}
@@ -68,6 +127,7 @@ def simulate_coherent(circuit, st):
     lim = 10 ** (st.floor_dbm / 10)
     converged, runaway, loop = False, False, 0.0
     it = 0
+    speed = _Anderson()
     with coherent_mode():
         for it in range(1, st.max_iter + 1):
             # what each block creates from the waves now arriving, and its operating point
@@ -103,11 +163,20 @@ def simulate_coherent(circuit, st):
                         t[chunk[k]] = [float(f[k]), float(power[k, i]), float(phase[k, i])]
             for key in rf:
                 new_out[key].prune(st.floor_dbm, st.max_tones)
+            # the waves this round started from are what left the ports last round
+            ahead = speed(_phasors(outgoing, rf), _phasors(new_out, rf))
+            if ahead is not None:
+                for (key, v), w in ahead.items():
+                    e = new_out[key]._t.get(v)
+                    if e is not None:
+                        e[1], e[2] = float(abs(w) ** 2), float(np.angle(w))
             new_inc = {}
             for key in every:
                 peer = circuit.wires.get(key)
                 new_inc[key] = new_out[peer] if peer else Spectrum()
-            still = all(new_inc[k].approx_equal(incident[k], st.tol_db, st.floor_dbm + 3, tol_phase) for k in every)
+            # a change 20 dB under the floor is less than dropping the products below it already makes
+            still = all(new_inc[k].approx_equal(incident[k], st.tol_db, st.floor_dbm + 3, tol_phase, st.floor_dbm - 20)
+                        for k in every)
             incident, outgoing = new_inc, new_out
             if still:
                 converged = True
@@ -115,19 +184,18 @@ def simulate_coherent(circuit, st):
             if max(s.total_dbm() for s in new_out.values()) > RUNAWAY_DBM:
                 runaway = True
                 break
+    from .blocks.mixer import settle_hint
     if runaway:
         warnings.setdefault("<solver>", []).append(
             f"levels passed {RUNAWAY_DBM:.0f} dBm and kept growing, so the solve stopped and these levels mean nothing: "
-            "products gain on each pass. A mixer with reflective filters on both ports does this: put a pad of "
-            "about 6 dB on one side, or give one filter a plain vswr")
+            f"products gain on each pass. {settle_hint(circuit)}")
     elif loop >= 1.0:
         converged = False
         warnings.setdefault("<solver>", []).append(
             f"a feedback loop has gain {loop:.2f} at some frequency: no steady state, these levels mean nothing")
     elif not converged:
         warnings.setdefault("<solver>", []).append(
-            f"did not converge in {st.max_iter} rounds. A loop through a nonlinear block does this, such as a mixer with "
-            "reflective filters on both ports: put a pad of about 6 dB on one side, or give one filter a plain vswr")
+            f"did not converge in {st.max_iter} rounds. {settle_hint(circuit)}")
     from .circuit import settle_warnings
     settle_warnings(circuit, warnings, lambda port: len(incident[port]) > 0)
     return Result(circuit, incident, outgoing, it, converged, warnings, st)

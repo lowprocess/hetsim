@@ -168,7 +168,8 @@ What a bounce does depends on its phase, so it depends on the solver:
 - **Coherent tone solver:** bounces add with their phase. It runs when the circuit has a `line`, or
   with `settings: {coherent: true}`. See Phase and electrical length.
 - **Time-domain solver:** always coherent. A plain wire has zero length, so without a `line` it shows
-  the top of the ripple. `sparam` with `vswr: file` uses the file's real phase.
+  the top of the ripple. `sparam` with `vswr: file` uses the file's real phase. A mixer's IF port
+  reflects with the opposite sign to its RF port, as a lossless converting network must; see below.
 
 `hetsim match` reports what each port sees, including everything behind it. A pad
 improves the return loss by twice its loss, an amplifier by its gain less its reverse
@@ -215,11 +216,27 @@ python -m hetsim match examples/vhf_reactive.yaml --port iff.in --range 10.2MHz:
 - **Solver.** It uses the coherent solver, as a `line` does. `ideal_filter` doesn't take it: a brick wall
   has no phase to derive.
 
-**A mixer with reactive filters on both ports doesn't settle.** Every conversion path adds in phase on the
-tone solvers and in the time domain alike, so a pass through the mixer has amplitude gain of about 1 summed over
-its sidebands, and only the filters' own small loss is left to stop it. The solvers stop and say so, and the
-figures are not usable. The usual bench fix works here as well: on the VHF receiver a 6 dB pad on either
-side settled it and 3 dB did not. Or leave one of the two filters absorptive, as `examples/vhf_reactive.yaml` does.
+**A mixer between reactive filters.** A wave that the IF filter sends back goes through the mixer again,
+to the image filter, back, and so on. Whether that dies away depends on the mixer being passive, and two things
+make it so:
+
+- **The LO harmonics have the signs of a switching waveform.** The input is multiplied by the sum of the LO
+  harmonics, at the spur table's levels. With them all in phase that sum peaks well above 1 (1.29 for
+  `dbm_generic` at 6 dB conversion loss), and each pass gained. A diode ring switches, so the harmonics take a
+  square wave's signs: + + − − from m = 0, with the even ones as for a slightly uneven duty cycle. The sum
+  then peaks at 0.91, and each pass loses. `Mixer.conversion_peak()` gives the figure.
+- **The IF port reflects with the opposite sign to the RF port.** With both in phase, a conversion of 0.91
+  and the VSWRs of 1.5 and 1.8 on `examples/vhf_reactive_pad.yaml` would come to 1.16.
+
+The VHF receiver with both filters reactive and no pad now settles in 83 rounds, and the time-domain solver
+agrees to 0.001 dB. The tone solver needs more rounds than usual here, since high above the IF both filters
+reflect nearly everything and the mixer loses only a few percent a pass; after 20 rounds it combines the last
+few (Anderson acceleration) to get there sooner, and a change 20 dB below the floor counts as settled.
+
+A mixer given only a conversion loss has a sine LO, and a sine converts without loss at 6 dB: its sum peaks at
+1.00, so between reactive filters it never settles, and below 6 dB it gains and runs away. That is a
+multiplier, not a passive mixer. The solvers say so, naming the mixer; give it its spur table or
+`lo_waveform: square`, more conversion loss, or a pad of a few dB.
 
 ## Phase and electrical length
 

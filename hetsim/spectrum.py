@@ -319,8 +319,12 @@ class Spectrum:
         return [{"freq": t.freq, "power_dbm": t.power_dbm, "label": t.label, "order": t.order}
                 for t in self]
 
-    def approx_equal(self, other: "Spectrum", tol_db: float, floor_dbm: float, tol_phase: float | None = None) -> bool:
+    def approx_equal(self, other: "Spectrum", tol_db: float, floor_dbm: float, tol_phase: float | None = None,
+                     settled_dbm: float | None = None) -> bool:
+        """Same tones above floor_dbm, each within tol_db (and tol_phase). With settled_dbm, a tone whose change
+        as a phasor is below that level counts as settled however small the tone."""
         lim = dbm_to_mw(floor_dbm)
+        still = dbm_to_mw(settled_dbm) if settled_dbm is not None else None
         keys = {v for v, e in self._t.items() if e[1] >= lim} | \
                {v for v, e in other._t.items() if e[1] >= lim}
         for v in keys:
@@ -328,6 +332,8 @@ class Spectrum:
             b = other._t.get(v)
             if a is None or b is None:
                 return False
+            if still is not None and abs(cmath.rect(math.sqrt(a[1]), a[2]) - cmath.rect(math.sqrt(b[1]), b[2])) ** 2 < still:
+                continue
             if abs(10 * math.log10(a[1] / b[1])) > tol_db:
                 return False
             if tol_phase is not None and abs(cmath.phase(cmath.rect(1.0, a[2] - b[2]))) > tol_phase:

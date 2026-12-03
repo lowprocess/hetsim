@@ -20,7 +20,7 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | Class | Netlist type | Models |
 |---|---|---|
 | `Source` | `source` | CW, tuned, swept and wideband tones, harmonics, phase noise |
-| `Mixer` | `mixer` | Conversion, isolation, spur tables, IM, `nf_db` |
+| `Mixer` | `mixer` | Conversion, isolation, spur tables, IM, `nf_db`. LO harmonics carry a switching waveform's signs; `conversion_peak()` is the peak of that waveform, at most 1 for a passive mixer |
 | `Amplifier` | `amplifier` | Gain, intercepts, Rapp compression, reverse isolation, `nf_db` |
 | `Filter` | `filter` | Analytic Butterworth, Chebyshev, elliptic and Bessel responses |
 | `IdealFilter` | `ideal_filter` | Brick wall |

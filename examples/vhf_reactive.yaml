@@ -3,8 +3,8 @@
 #   python -m hetsim noise examples/vhf_reactive.yaml --source ant --tone RF --port ifamp.out --band 10.6MHz:10.8MHz
 #   python -m hetsim budget examples/vhf_reactive.yaml --tone RF --bw 200kHz
 #   python -m hetsim run examples/vhf_reactive.yaml -p ifamp.out --solver td --band 9MHz:12MHz
-# `img` stays absorptive on purpose. Make it reactive too and the mixer has reflective filters on both
-# ports, which won't settle: the solvers stop and say so. vhf_reactive_pad.yaml shows the fix.
+# `img` stays absorptive here. vhf_reactive_pad.yaml makes it reactive too, so the mixer has reflective
+# filters on both ports.
 name: VHF reactive filters
 blocks:
   ant:
