@@ -426,7 +426,7 @@ def test_pll_window_and_analysis_dialog(app, tmp_path):
     try:
         w.grab()                                                   # the loop's symbols and feedback wires paint
         assert "locked at 110.7 MHz" in w.msgs.text()              # the loop's line under the plots
-        d = AnalysisDialog(w.model, w.panel.collect(), w)
+        d = AnalysisDialog(w.model, w.panel.collect(), w, on_apply=w.sch_op)
         assert d.vco.count() == 1 and d.vco.currentText() == "vco"
         d.start.setText("98.7MHz")
         d.run_pll()
@@ -440,9 +440,17 @@ def test_pll_window_and_analysis_dialog(app, tmp_path):
         d.run_pll_opt()                                            # a loop filter chosen within the limits typed
         assert "reference spur below -80 dBc" in d.out.toPlainText() and "chosen" in d.out.toPlainText()
         assert d.plot.chart["id"] == "rms" and d.pick.count() == 3
-        d.max_hump.setText("0.01")                                 # asked for flatter than this loop can be
+        assert d.apply_btn.isVisibleTo(d) and d.apply_btn.text() == "Apply to lf"
+        before = w.model.text
+        d.apply_btn.click()                                        # the choice goes into the netlist, undoably
+        lf = w.model.base["blocks"]["lf"]
+        assert w.model.text != before and "Applied to lf" in d.out.toPlainText() and not d.apply_btn.isVisibleTo(d)
+        assert str(lf["bw"]).endswith("Hz") and "phase_margin_deg" in lf
+        w.do_undo()
+        assert w.model.text == before
+        d.max_spur.setText("-250")                                 # a spur no loop filter here gets below
         d.run_pll_opt()
-        assert "within the limits" in d.out.toPlainText()
+        assert "keeps vco locked within the limits" in d.out.toPlainText() and not d.apply_btn.isVisibleTo(d)
         d.close()
     finally:
         _dispose(w, app)

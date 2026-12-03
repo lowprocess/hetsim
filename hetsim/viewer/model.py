@@ -714,8 +714,8 @@ class ViewerModel:
     def edit(self, op: dict) -> dict:
         """Apply one schematic operation to the netlist text and rebuild.
 
-        op: {"op": "move" | "flip" | "add" | "delete" | "rename" | "connect" | "disconnect", ...}, plus an
-        optional "layout" {block: {x, y}} merged first, so blocks placed automatically stay put.
+        op: {"op": "move" | "flip" | "add" | "delete" | "rename" | "connect" | "disconnect" | "set" | "limits", ...},
+        plus an optional "layout" {block: {x, y}} merged first, so blocks placed automatically stay put.
         """
         old = parse_text(self.text)
         new = copy.deepcopy(old)
@@ -771,6 +771,18 @@ class ViewerModel:
             if new.get("layout") and was in new["layout"]:
                 new["layout"] = {(now if k == was else k): v for k, v in new["layout"].items()}
             renames = {was: now}
+        elif kind == "set":        # parameters of one block: an analysis's result applied to the netlist
+            name = op.get("block")
+            if name not in blocks or not isinstance(blocks[name], dict):
+                raise NetlistTextError(f"no block {name!r}")
+            spec = dict(blocks[name])
+            for k in op.get("drop") or ():
+                spec.pop(k, None)
+            for k, v in (op.get("params") or {}).items():
+                if k == "type":
+                    raise NetlistTextError("a block's type can't be set: add a new block")
+                spec[k] = v
+            blocks[name] = spec
         elif kind == "limits":
             name, path, rng = op.get("block"), op.get("path"), op.get("range")
             if name not in blocks:

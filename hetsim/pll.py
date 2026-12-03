@@ -1389,6 +1389,23 @@ class LoopChoice:
         """Put the chosen filter into the circuit, in place of the loop's own."""
         circuit.replace(self.loop_filter, self.block())
 
+    # a filter given by components has its bandwidth and margin from them: they give way to the design
+    COMPONENTS = ("c1", "r2", "c2", "r3", "c3", "r4", "c4")
+
+    def edit(self) -> dict:
+        """The change to the loop filter's netlist entry, as the viewers apply it: {"op": "set", "block", "params",
+        "drop"}. Other settings on the filter, such as r1 or resistor_noise, stay as they are."""
+        from .units import fmt_freq
+        whole = lambda x: int(x) if float(x).is_integer() else float(f"{x:g}")  # noqa: E731
+        params = {"order": self.order, "bw": fmt_freq(self.bw, 6).replace(" ", ""),
+                  "phase_margin_deg": whole(self.phase_margin)}
+        drop = list(self.COMPONENTS)
+        if self.order >= 3 and self.pole_ratio != 0.3:
+            params["pole_ratio"] = whole(self.pole_ratio)
+        else:
+            drop.append("pole_ratio")      # the default
+        return {"op": "set", "block": self.loop_filter, "params": params, "drop": drop}
+
     def netlist_line(self) -> str:
         ratio = "" if self.order < 3 or self.pole_ratio == 0.3 else f", pole_ratio: {self.pole_ratio:g}"
         return (f"{self.loop_filter}: {{type: loop_filter, order: {self.order}, bw: {self.bw:.6g}, "

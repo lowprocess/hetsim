@@ -707,7 +707,10 @@ python -m hetsim pll examples/pll_offset_loop.yaml --optimise --max-hump 1 --fro
   from `start`, and the quickest is chosen.
 - The table shows the loop before and after, the best at each margin, which limit ruled the others
   out, how wide a loop each margin allows, and the line to put in the netlist. Both viewers have it as **Optimise loop filter** beside
-  **PLL loop**, with charts of rms phase error, noise hump and worst spur against bandwidth.
+  **PLL loop**, with charts of rms phase error, noise hump and worst spur against bandwidth. Its
+  **Apply** button writes the choice into the netlist (order, `bw`, `phase_margin_deg` and a
+  `pole_ratio` other than 0.3), in place of the filter's design or components and keeping its other
+  settings, as one edit that Undo takes back.
 
 Without a spur limit it takes all the bandwidth the comparison frequency allows whenever the loop is
 cleaner than the VCO, and the reference spur rises with it, so give `max_spur_dbc` when spurs

@@ -354,7 +354,7 @@ class MainWindow(QMainWindow):
         if self.model is None:
             return
         from .analysis import AnalysisDialog
-        self.analysis = AnalysisDialog(self.model, self.panel.collect(), self)
+        self.analysis = AnalysisDialog(self.model, self.panel.collect(), self, on_apply=self.sch_op)
         self.analysis.show()
 
     def _segmented(self, tb, items, fn):
@@ -693,10 +693,11 @@ class MainWindow(QMainWindow):
         return not self.editor.modified() or QMessageBox.question(
             self, "Netlist", "The netlist editor has changes that aren't applied. Discard them?") == QMessageBox.StandardButton.Yes
 
-    def sch_op(self, op: dict, layout: bool = True):
+    def sch_op(self, op: dict, layout: bool = True) -> bool:
+        """Make one netlist edit; False when it didn't take (refused, or the editor's changes were kept)."""
         if not self._discard_editor_edits():
             self.sch.rebuild()
-            return
+            return False
         if layout:   # pin every block where it is drawn, so auto-placed ones stay put
             op["layout"] = self.sch.layout_now()
         before = self.model.text
@@ -705,7 +706,7 @@ class MainWindow(QMainWindow):
         except NetlistTextError as e:
             self.show_msgs([("err", str(e))])
             self.sch.load(self.info["schematic"], self.info["groups"], self.probe, self.vs.incident)
-            return
+            return False
         self._push_undo(before, info["text"])
         if op["op"] in ("move", "flip"):   # only the layout changed: no need to re-simulate
             self.info["schematic"], self.info["text"] = info["schematic"], info["text"]
@@ -714,11 +715,12 @@ class MainWindow(QMainWindow):
                 self.sch.load(info["schematic"], self.info["groups"], self.probe, self.vs.incident)
                 self.sch.select_block(op["block"])
             self.undo_btn.setEnabled(True)
-            return
+            return True
         self.load_model(info, keep=True, renames={op["block"]: op["to"]} if op["op"] == "rename" else {})
         if info.get("added"):   # a new block: select it and show its parameters
             self.panel.show_block(info["added"])
             self.sch.select_block(info["added"])
+        return True
 
     def _push_undo(self, before, after):
         if before != after:

@@ -1468,3 +1468,28 @@ def test_seed_and_dither_turn_a_short_patterns_spurs_into_noise():
     assert (d["seed"], d["dither"], d["modulus"]) == (1, True, 1000)
     g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(ViewerModel.from_circuit(c).base)}["ndiv"]
     assert g["dither"]["kind"] == "bool" and g["seed"]["kind"] == "int" and g["seed"]["value"] == 1
+
+
+def test_the_optimisers_choice_applied_from_the_viewer():
+    from hetsim.viewer import ViewerModel
+    from hetsim.viewer.analysis import analyse
+    from hetsim.viewer.model import NetlistTextError
+    m = ViewerModel.from_file(EXAMPLES / "pll_divider_loop.yaml")
+    r = analyse(m, {"kind": "pll_opt", "vco": "vco", "max_peaking": "2"})
+    change = r["apply"]
+    assert change["label"] == "Apply to lf" and "Apply puts this filter into the netlist" in r["text"]
+    assert change["params"] == {"order": 3, "bw": "128kHz", "phase_margin_deg": 75}
+    assert "c1" in change["drop"] and "pole_ratio" in change["drop"]
+    info = m.edit({k: v for k, v in change.items() if k != "label"})
+    assert "lf: {type: loop_filter, order: 3, bw: 128kHz, phase_margin_deg: 75}" in info["text"]
+    assert "bandwidth 128 kHz, phase margin 75.0°" in analyse(m, {"kind": "pll", "vco": "vco"})["text"]
+    # a filter given by its components gives them up to the design
+    m.edit({"op": "set", "block": "lf", "params": {"c1": "1nF", "r2": "1k", "c2": "10nF", "r3": "2k", "c3": "200pF"},
+            "drop": ["bw"]})
+    m.edit({k: v for k, v in change.items() if k != "label"})
+    assert "c1" not in m.base["blocks"]["lf"] and m.base["blocks"]["lf"]["bw"] == "128kHz"
+    for bad in ({"block": "nosuch", "params": {"bw": 1}}, {"block": "lf", "params": {"type": "filter"}},
+                {"block": "lf", "params": {"order": 9}}):
+        with pytest.raises(NetlistTextError):
+            m.edit({"op": "set", **bad})
+    assert m.base["blocks"]["lf"]["order"] == 3                    # a refused edit leaves the netlist as it was

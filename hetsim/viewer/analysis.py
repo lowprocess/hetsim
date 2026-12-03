@@ -203,7 +203,9 @@ def _pll_opt(c, req: dict) -> dict:
     if any(r["spur_dbc"] is not None for r in rows):
         charts.append(_chart("spur", f"{ch.vco}: worst spur against loop bandwidth", x, "Loop bandwidth", "Hz", "dBc",
                              [(name, [r["spur_dbc"] for r in rows])], "Worst spur (dBc)", x_log=True))
-    return {"text": ch.table() + "\n\nSet the loop filter's bw and phase_margin_deg to these to use it.", "charts": charts}
+    return {"text": ch.table() + f"\n\nApply puts this filter into the netlist, in place of {ch.loop_filter}'s settings.",
+            "charts": charts,
+            "apply": {**ch.edit(), "label": f"Apply to {ch.loop_filter}"}}
 
 
 def _ff(f: float) -> str:

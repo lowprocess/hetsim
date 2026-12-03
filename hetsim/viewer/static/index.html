@@ -296,6 +296,7 @@ summary { transition: background 0.4s; }
     <button data-k="noise">Noise figure</button><button data-k="wires">VSWR at every wire</button><button data-k="match">VSWR sweep</button>
     <button data-k="budget">Receiver budget</button><button data-k="vary">Vary parameter</button><button data-k="tolerance">Monte Carlo</button><button data-k="pll" title="Lock, bandwidth and phase margin, reference spurs, phase noise and the lock transient">PLL loop</button><button data-k="pll_opt" title="Choose the loop bandwidth and phase margin for the least phase noise and quickest lock, within the limits beside the VCO">Optimise loop filter</button>
     <select id="anpick" title="Which chart to show"></select>
+    <button id="anapply" style="display:none" title="Put this result into the netlist (Undo takes it back out)">Apply</button>
     <button id="anclose" class="end">Close</button>
   </div>
   <canvas id="anchart" role="img" aria-label="analysis chart; the same figures are in the table below"></canvas>
@@ -1543,6 +1544,7 @@ async function schOp(op, opt = {}) {
   if (m.added) S.sel = { kind: "block", name: m.added };
   loadModel(m, { keep: true, renames: op.op === "rename" ? { [op.block]: op.to } : {} });
   if (m.added) focusParams(m.added);
+  return true;
 }
 
 async function undo() {
@@ -2022,7 +2024,7 @@ function carrySliders(prev, ren) {
 }
 
 // ------------------------------------------------------------------ analysis: noise, VSWR, budget
-const AN = { opts: null, charts: [], hover: null, geom: null };
+const AN = { opts: null, charts: [], hover: null, geom: null, apply: null };
 const num = (v) => String(parseFloat(v.toPrecision(5)));
 
 async function anPost(body) {
@@ -2069,14 +2071,35 @@ async function anRun(kind) {
   if (kind === "pll_opt") Object.assign(q, { vco: $("anvco").value, start: $("anstart").value.trim(), max_peaking: $("anpeak").value.trim(), max_spur: $("anspur").value.trim(), max_hump: $("anhump").value.trim() });
   if (kind === "tolerance") Object.assign(q, { runs: +$("anruns").value, specs: $("anspecs").value.split(",").map((s) => s.trim()).filter(Boolean) });
   $("anout").textContent = "working…";
+  anOffer(null);
   let d;
   try { d = await anPost(q); } catch (e) { d = { error: "viewer server not reachable: " + e }; }
   $("anout").textContent = d.error || d.text;
+  anOffer(d.error ? null : d.apply);
   const keep = $("anpick").value;
   AN.charts = d.error ? [] : d.charts;
   fillSelect($("anpick"), AN.charts.map((c) => c.title));
   if (AN.charts.some((c) => c.title === keep)) $("anpick").value = keep;
   anShow();
+}
+
+// an analysis that proposes a change (the loop filter optimiser) offers to make it in the netlist
+function anOffer(change) {
+  AN.apply = change || null;
+  const b = $("anapply");
+  b.style.display = AN.apply ? "" : "none";
+  if (AN.apply) b.textContent = AN.apply.label || "Apply";
+}
+
+async function anApply() {
+  if (!AN.apply) return;
+  const { label, ...op } = AN.apply;
+  if (await schOp(op)) {
+    anOffer(null);
+    $("anout").textContent += `\n\nApplied to ${op.block}. Undo takes it back out.`;
+  } else {
+    $("anout").textContent += "\n\nNot applied: the message bar says why.";
+  }
 }
 
 function anShow() {
@@ -2190,6 +2213,7 @@ function hookAnalysis() {
   $("ansrc").addEventListener("change", anTones);
   $("anvary").addEventListener("change", anVaryRange);
   $("anpick").addEventListener("change", anShow);
+  $("anapply").addEventListener("click", anApply);
   document.querySelectorAll("#anbtns button[data-k]").forEach((b) => b.addEventListener("click", () => anRun(b.dataset.k)));
   const cv = $("anchart");
   cv.addEventListener("mousemove", (e) => {

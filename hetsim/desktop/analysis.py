@@ -165,8 +165,12 @@ class LinePlot(QWidget):
 
 
 class AnalysisDialog(QDialog):
-    def __init__(self, model, edits: dict, parent=None):
+    """on_apply(op) makes an edit the analysis proposes (the loop filter optimiser's choice) in the netlist, as a
+    schematic edit, and says whether it took."""
+
+    def __init__(self, model, edits: dict, parent=None, on_apply=None):
         super().__init__(parent)
+        self.on_apply, self.proposal = on_apply, None
         self.setWindowTitle("Noise figure, VSWR, receiver budget and phase-locked loops")
         self.resize(860, 760)
         self.model, self.edits = model, edits
@@ -234,6 +238,11 @@ class AnalysisDialog(QDialog):
             b.clicked.connect(fn)
             buttons.addWidget(b)
         buttons.addStretch(1)
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setToolTip("Put this result into the netlist (Undo takes it back out)")
+        self.apply_btn.clicked.connect(self.apply)
+        self.apply_btn.setVisible(False)
+        buttons.addWidget(self.apply_btn)
         self.pick = QComboBox()
         self.pick.currentIndexChanged.connect(self._show_chart)
         self.plot = LinePlot()
@@ -288,12 +297,30 @@ class AnalysisDialog(QDialog):
     def _run(self, kind: str, **kw):
         r = analyse(self.model, {"kind": kind, "params": self.edits, "source": self.source.currentText(),
                                  "tone": self.tone.currentText(), **kw})
+        self._offer(None)
         if "error" in r:
             self.out.setPlainText(r["error"])
             self._set_charts([])
             return
         self.out.setPlainText(r["text"])
         self._set_charts(r["charts"])
+        self._offer(r.get("apply"))
+
+    def _offer(self, change: dict | None):
+        self.proposal = change if self.on_apply else None
+        self.apply_btn.setVisible(self.proposal is not None)
+        if self.proposal:
+            self.apply_btn.setText(self.proposal.get("label", "Apply"))
+
+    def apply(self):
+        if not self.proposal:
+            return
+        op = {k: v for k, v in self.proposal.items() if k != "label"}
+        if self.on_apply(op):
+            self._offer(None)
+            self.out.appendPlainText(f"\nApplied to {op['block']}. Undo takes it back out.")
+        else:
+            self.out.appendPlainText("\nNot applied: the message bar says why.")
 
     def run_noise(self):
         self._run("noise", port=self.port.currentText(), band=self.band.text())
