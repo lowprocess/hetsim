@@ -48,6 +48,7 @@ class MainWindow(QMainWindow):
         self.probe = None
         self.sweep_pts = None
         self.pn_on = True
+        self.coherent = "auto"          # settings.coherent: which tone solver, as the Phase menu names it
         self.undo: list[str] = []
         self.sliders_dirty = False
         self.runner = SimRunner(model, self)
@@ -79,6 +80,14 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         self.solver_group = self._segmented(tb, [("td", "Time domain"), ("both", "TD + tone"), ("tone", "Tone")],
                                             self._solver_changed)
+        tb.addWidget(QLabel("  Phase "))
+        self.phase = QComboBox()
+        self.phase.addItems(["auto", "coherent", "power"])
+        self.phase.setToolTip("The tone solver: coherent tracks phase through reflections and lines, power adds in "
+                              "power. auto is coherent when the circuit has a line or a filter with vswr: reactive. "
+                              "The netlist's settings: coherent; written back with the sliders")
+        self.phase.currentTextChanged.connect(self._phase_changed)
+        tb.addWidget(self.phase)
         tb.addSeparator()
         tb.addWidget(QLabel("Resolution "))
         self.res = QLineEdit()
@@ -360,7 +369,7 @@ class MainWindow(QMainWindow):
         if self.model is None:
             return
         from .analysis import AnalysisDialog
-        self.analysis = AnalysisDialog(self.model, self.panel.collect(), self, on_apply=self.sch_op)
+        self.analysis = AnalysisDialog(self.model, self.edits(), self, on_apply=self.sch_op)
         self.analysis.show()
 
     def _segmented(self, tb, items, fn):
@@ -396,6 +405,9 @@ class MainWindow(QMainWindow):
             carry_values(prev, info["groups"], renames)
         else:
             self.sliders_dirty = False
+            self.coherent = info["coherent"]
+        with QSignalBlocker(self.phase):
+            self.phase.setCurrentText(self.coherent)
         self._title()
         with QSignalBlocker(self.port):
             self.port.clear()
@@ -417,7 +429,7 @@ class MainWindow(QMainWindow):
     def request(self) -> dict:
         rbw = self.vs.rbw
         return {
-            "params": self.panel.collect(), "probe": self.probe, "incident": self.vs.incident,
+            "params": self.edits(), "probe": self.probe, "incident": self.vs.incident,
             "solver": self.vs.solver, "resolution": self.vs.resolution, "sweep_points": self.sweep_pts,
             "rbw": rbw, "phase_noise": self.pn_on, "noise": self.vs.noise,
             "noise_band": list(self.vs.view) if self.vs.view else None,
@@ -467,7 +479,8 @@ class MainWindow(QMainWindow):
                              "noise trace."))
         self.show_msgs(msgs)
         plan = d.get("plan")
-        self.status.setText((plan.split(" (products")[0] + " · " if plan else "tone solver · ") + f"{d['elapsed_ms']} ms")
+        tone = "coherent tone solver · " if d.get("coherent") else "tone solver · "
+        self.status.setText((plan.split(" (products")[0] + " · " if plan else tone) + f"{d['elapsed_ms']} ms")
         self._fill_pick()
         self.sch.refresh(readings=d.get("detectors", {}))
         self._update_frames()
@@ -497,6 +510,17 @@ class MainWindow(QMainWindow):
     def _dir_changed(self, v):
         self.vs.incident = v == "in"
         self.sch.refresh(incident=self.vs.incident)
+        self.simulate()
+
+    def edits(self) -> dict:
+        """The slider values, with the run settings the viewer sets."""
+        return {**self.panel.collect(), "@settings": {"coherent": self.coherent}}
+
+    def _phase_changed(self, v):
+        if v == self.coherent:
+            return
+        self.coherent = v
+        self._touched()
         self.simulate()
 
     def _solver_changed(self, v):
@@ -779,7 +803,7 @@ class MainWindow(QMainWindow):
         self.pull_box.setVisible(self.sliders_dirty)
 
     def pull_sliders(self):
-        d = self.model.netlist(self.panel.collect(), self.vs.resolution if self.vs.solver != "tone" else None)
+        d = self.model.netlist(self.edits(), self.vs.resolution if self.vs.solver != "tone" else None)
         cur = self.editor.code.textCursor()
         cur.select(QTextCursor.SelectionType.Document)
         cur.insertText(dump_text(d, self.model.format))   # one undo step in the editor
@@ -948,7 +972,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export netlist", name, "YAML (*.yaml *.yml);;JSON (*.json)")
         if not path:
             return
-        d = self.model.netlist(self.panel.collect(), self.vs.resolution if self.vs.solver != "tone" else None)
+        d = self.model.netlist(self.edits(), self.vs.resolution if self.vs.solver != "tone" else None)
         Path(path).write_text(dump_text(d, "json" if path.lower().endswith(".json") else "yaml"))
         self.statusBar().showMessage(f"exported to {path}", 5000)
 

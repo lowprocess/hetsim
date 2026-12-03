@@ -204,6 +204,8 @@ summary { transition: background 0.4s; }
   <label>Port <select id="probe"></select></label>
   <div class="seg" id="dir"><button data-v="out" class="on">leaving</button><button data-v="in">arriving</button></div>
   <div class="seg" id="solver"><button data-v="td" class="on">Time domain</button><button data-v="both">TD + tone</button><button data-v="tone">Tone</button></div>
+  <label title="The tone solver: coherent tracks phase through reflections and lines, power adds in power. auto is coherent when the circuit has a line or a filter with vswr: reactive. The netlist's settings: coherent; written back with the sliders">Phase
+    <select id="phase"><option>auto</option><option>coherent</option><option>power</option></select></label>
   <label>Resolution <input type="text" id="res" size="8"></label>
   <span id="swctl" style="display:none">
     <label title="Show each product's track while the swept tones step across their bands"><input type="checkbox" id="swshow" checked> Band sweep</label>
@@ -343,7 +345,7 @@ function unitFor(f) {
 // ------------------------------------------------------------------ state
 const S = {
   model: null, groups: [], probe: null, dir: "out", solver: "td",
-  resolution: 1e5, floor: -160, data: null, view: null, sweepPts: null, swSel: null, rbw: null, pn: true, noise: false, swOut: null,
+  resolution: 1e5, floor: -160, data: null, view: null, sweepPts: null, swSel: null, rbw: null, pn: true, noise: false, swOut: null, coherent: "auto",
   busy: false, pending: false, points: [], drag: null,
   text: "", slidersDirty: false,
   pos: {}, sel: null, sv: { k: 1, tx: 40, ty: 40 }, undo: [],
@@ -598,6 +600,7 @@ function collect() {
     }
     out[g.block] = kv;
   }
+  out["@settings"] = { coherent: S.coherent };   // the Phase menu: the netlist's settings.coherent
   return out;
 }
 
@@ -652,7 +655,7 @@ async function simulate() {
           "Set Resolution to the RBW or finer, or use the tone solver, for a continuous noise trace."]);
       }
       showMsgs(msgs);
-      $("status").textContent = (d.plan ? d.plan.replace(/ \(products.*\)/, "") + " · " : "tone solver · ") + d.elapsed_ms + " ms";
+      $("status").textContent = (d.plan ? d.plan.replace(/ \(products.*\)/, "") + " · " : d.coherent ? "coherent tone solver · " : "tone solver · ") + d.elapsed_ms + " ms";
       draw();
     }
   } catch (e) {
@@ -1965,6 +1968,7 @@ function hookHeader() {
   $("rbw").addEventListener("change", () => { S.rbw = $("rbw").value ? parseF($("rbw").value) : null; simulate(); });
   $("pnon").addEventListener("change", () => { S.pn = $("pnon").checked; simulate(); });
   $("noiseon").addEventListener("change", () => { S.noise = $("noiseon").checked; simulate(); });
+  $("phase").addEventListener("change", () => { S.coherent = $("phase").value; touched(); simulate(); });
   $("swinterp").addEventListener("change", () => drawFFT());
   $("swpick").addEventListener("change", () => setSwSel($("swpick").value));
   // the plot's range; a view from 0 Hz starts the grid a little in (a product at 0 Hz is DC)
@@ -2028,7 +2032,8 @@ function loadModel(m, opt = {}) {
   S.model = m;
   S.groups = m.groups;
   S.text = m.text;
-  if (opt.keep) carrySliders(prev, ren); else S.slidersDirty = false;
+  if (opt.keep) carrySliders(prev, ren); else { S.slidersDirty = false; S.coherent = m.coherent || "auto"; }
+  $("phase").value = S.coherent;
   if ($("src").value !== m.text) $("src").value = m.text;
   if (S.sel && S.sel.kind === "block" && ren[S.sel.name]) S.sel.name = ren[S.sel.name];
   if (S.sel && !schSelValid()) S.sel = null;

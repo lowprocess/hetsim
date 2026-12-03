@@ -165,8 +165,9 @@ stopband does not reflect by itself: it stays absorptive unless you give it a ta
 What a bounce does depends on its phase, so it depends on the solver:
 
 - **Tone solver:** bounces add in power, which gives the average of the ripple.
-- **Coherent tone solver:** bounces add with their phase. It runs when the circuit has a `line`, or
-  with `settings: {coherent: true}`. See Phase and electrical length.
+- **Coherent tone solver:** bounces add with their phase. It runs when the circuit has a `line` or a
+  filter with `vswr: reactive`, or with `settings: {coherent: true}`. See Phase and electrical length.
+  The viewers' **Phase** menu sets it too.
 - **Time-domain solver:** always coherent. A plain wire has zero length, so without a `line` it shows
   the top of the ripple. `sparam` with `vswr: file` uses the file's real phase. A mixer's IF port
   reflects with the opposite sign to its RF port, as a lossless converting network must; see below.
@@ -338,7 +339,7 @@ The trace works backwards from the output around a tone-solver operating point:
   them if it has a band. Give the stimulus and its LO tracking bands.
 
 `noise_figure()` and `noise_sweep()` are the same from Python. Both viewers offer `nf_db` and a
-single-number `vswr` as parameters.
+single-number `vswr` as parameters, and a filter's `vswr: reactive` (see Live viewer).
 
 `noise_floor(circuit, port, fmin, fmax)` is the thermal noise density at a port across a band: every
 block's noise and every termination at T0, traced through gain, filters, conversions and reflections as
@@ -1074,6 +1075,12 @@ amplifier's OP1dB, have a checkbox that switches them in or out.
   the time-domain solver's, where a tone's power is that of one bin too. With an RBW
   it is added into the trace as density × noise bandwidth, as an analyser shows it.
   It covers the zoomed span, or from 0 to just past the strongest tones.
+- **Reflections.** A `filter` has a **reflection** menu: `vswr` (a number, or none) or
+  `reactive`. A `sparam` block's offers `vswr` or `file`, its S11 and S22. Per-port
+  `vswr` and tables are still edited in the netlist. The header's **Phase** menu
+  picks the tone solver: `auto` (coherent when the circuit has a `line` or a reactive
+  filter), `coherent` or `power`, which is `settings: coherent`. The status line says
+  which ran. Both are written to the netlist with the sliders.
 - **Mixer depth.** `max_order` on each mixer (a slider with an on/off box) limits
   the spur-table products it generates. It's also a speed control: on a two-mixer
   analyser chain, max order 4 took an update from 62 ms to 27 ms.

@@ -14,7 +14,7 @@ from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from hetsim.desktop.tracks import auto_layout, interp_track, noise_at, pn_at, rbw_trace, route, step_at  # noqa: E402
-from hetsim.viewer import ViewerModel  # noqa: E402
+from hetsim.viewer import ViewerModel, parse_text  # noqa: E402
 
 VHF = Path(__file__).parent.parent / "examples" / "vhf_single_conversion.yaml"
 
@@ -432,6 +432,33 @@ def test_pll_blocks_in_the_schematic(app):
     for kind in ("vco", "loop_filter", "comb"):
         assert symbol(kind)[2] is None and not symbol(kind)[1].isEmpty()       # drawn, not lettered
 
+
+def test_reflection_choice_and_phase_menu(app, tmp_path):
+    from hetsim.desktop.app import MainWindow
+    f = tmp_path / "pad.yaml"
+    f.write_text((VHF.parent / "vhf_reactive_pad.yaml").read_text())
+    m = ViewerModel.from_file(f)
+    m.sweep_workers = 1
+    w = MainWindow(m, sync=True, settings=_settings(tmp_path))
+    w.show()
+    app.processEvents()
+    try:
+        w._solver_changed("tone")
+        assert w.phase.currentText() == "auto" and w.status.text().startswith("coherent tone solver")
+        w.panel.show_block("iff")
+        row = w.panel.rows[("iff", "reflection")]
+        assert row.edit.currentText() == "reactive" and not w.panel.rows[("iff", "vswr")].isVisible()
+        row.edit.setCurrentText("vswr")                            # the number shows, off until ticked
+        assert w.panel.rows[("iff", "vswr")].isVisible() and w.sliders_dirty
+        w.phase.setCurrentText("power")
+        assert w.status.text().startswith("tone solver")
+        w.pull_sliders()                                           # both go into the netlist text
+        d = parse_text(w.editor.code.toPlainText())
+        assert d["settings"] == {"coherent": False} and "vswr" not in d["blocks"]["iff"]
+        assert d["blocks"]["img"]["vswr"] == "reactive"
+        w.grab()                                                   # the toolbar and rows paint
+    finally:
+        _dispose(w, app)
 
 def test_pll_window_and_analysis_dialog(app, tmp_path):
     from hetsim.desktop.analysis import AnalysisDialog

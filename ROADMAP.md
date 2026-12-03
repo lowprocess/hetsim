@@ -7,7 +7,7 @@ What hetsim doesn't do yet, and what comes next. Each entry says what happens to
 In priority order:
 
 1. **Choices for reactive filters.** Add a setting for series-first or shunt-first ladders, which have opposite reflection signs, and make the 0.1 dB best stopband return loss a parameter.
-2. **Reflection settings in the viewers.** `vswr: reactive`, `vswr: file` and `settings: coherent` can only be changed in the netlist.
+2. **Per-port reflections in the viewers.** A `vswr` given per port, or as a table against frequency, and the coherent solver's `tol_deg`, are edited in the netlist only.
 
 ## Limitations
 

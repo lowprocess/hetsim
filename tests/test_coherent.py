@@ -742,6 +742,52 @@ def test_viewer_edits_a_lines_impedance_and_loss():
     assert out["tone"][0]["p"] == pytest.approx(10 * math.log10(1 - (2 * 0.2 / 1.04) ** 2), abs=1e-3)
 
 
+
+def test_viewer_sets_reflections_and_the_tone_solver(tmp_path):
+    from hetsim.viewer import ViewerModel, describe
+    from hetsim.viewer.model import dump_text, parse_text
+    path = Path(__file__).parent.parent / "examples" / "vhf_reactive_pad.yaml"
+    m = ViewerModel.from_file(path)
+    info = m.info()
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in info["groups"]}
+    assert info["coherent"] == "auto"
+    assert g["iff"]["reflection"]["choices"] == ["vswr", "reactive"] and g["iff"]["reflection"]["value"] == "reactive"
+    assert not g["iff"]["vswr"]["enabled"] and g["iff"]["vswr"]["when"] == {"reflection": ["vswr"]}
+    assert "reflection" not in g["mix"] and "reflection" not in g["pad"]        # a number, or per port, only
+    req = {"probe": "ifamp.out", "solver": "tone", "params": {}}
+    peak = lambda r: max(t["p"] for t in r["tone"])                             # noqa: E731
+    reactive = m.simulate(req)
+    assert reactive["coherent"] and peak(reactive) == pytest.approx(-56.67, abs=0.01)
+    # each filter's reflection back to a number (the viewers send a hidden number as None): auto is then the power solver
+    plain = {b: {"reflection": "vswr", "vswr": None} for b in ("pre", "img", "iff")}
+    r = m.simulate({**req, "params": plain})
+    assert not r["coherent"] and peak(r) != pytest.approx(peak(reactive), abs=0.01)
+    assert m.simulate({**req, "params": {**plain, "@settings": {"coherent": "coherent"}}})["coherent"]
+    assert not m.simulate({**req, "params": {"@settings": {"coherent": "power"}}})["coherent"]
+    # and back to reactive from a number
+    d = m.netlist({"iff": {"reflection": "reactive", "vswr": None}, "pre": {"reflection": "vswr", "vswr": 1.3},
+                   "@settings": {"coherent": "coherent"}})
+    assert d["blocks"]["iff"]["vswr"] == "reactive" and d["blocks"]["pre"]["vswr"] == 1.3
+    assert d["settings"] == {"coherent": True}
+    assert "settings" not in m.netlist({"@settings": {"coherent": "auto"}})
+    text = dump_text(d, "yaml")                                                 # the sliders written to the netlist
+    assert parse_text(text)["settings"] == {"coherent": True} and "vswr: reactive" in text
+    with pytest.raises(KeyError, match="edit settings in the netlist"):
+        m.netlist({"@settings": {"tol_deg": 0.1}})
+    # a Touchstone block: its file's S11 and S22, or a number
+    f = tmp_path / "d.s2p"
+    f.write_text("# MHz S MA R 50\n50 0.5 40 0.5 0 0.5 0 0.25 90\n150 0.5 40 0.5 0 0.5 0 0.25 90\n")
+    d = {"blocks": {"s": {"type": "source", "tones": [{"name": "A", "freq": "100MHz", "power": 0}]},
+                    "d": {"type": "sparam", "file": str(f), "vswr": "file"}, "l": {"type": "load"}},
+         "chain": ["s", "d", "l"]}
+    p = {x["block"]: {q["path"]: q for q in x["params"]} for x in describe(d)}["d"]
+    assert p["reflection"]["choices"] == ["vswr", "file"] and p["reflection"]["value"] == "file"
+    m = ViewerModel(d)
+    req = {"probe": "d.out", "solver": "tone", "params": {}}
+    assert not m.simulate(req)["coherent"]                                     # its S11 has a phase to use, though:
+    assert m.simulate({**req, "params": {"@settings": {"coherent": "coherent"}}})["coherent"]
+    assert m.netlist({"d": {"reflection": "vswr", "vswr": 2}})["blocks"]["d"]["vswr"] == 2
+
 def test_pattern_lu_solves_every_bin_as_a_dense_solve_would():
     from hetsim.td.solver import _PatternLU, _SparseLU
     rng = np.random.default_rng(3)

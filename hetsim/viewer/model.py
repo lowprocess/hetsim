@@ -38,6 +38,9 @@ CHOICES = {
     "mode": ["pfd", "mixer"],
 }
 BOOLS = {"harmonics", "resistor_noise", "dither"}
+# blocks whose vswr can be their own reflection instead of a number: the viewers offer it as a choice
+REFLECTIONS = {"filter": "reactive", "sparam": "file"}
+COHERENT = {"auto": None, "coherent": True, "power": False}   # settings.coherent, as the viewers name it
 SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
         "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r1"}   # a loop filter's components: edit them in the netlist
 INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus", "seed"}
@@ -448,6 +451,16 @@ def describe(d: dict) -> list[dict]:
             if pname == "self" or pname in SKIP or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 continue
             raw = spec.get(pname, p.default)
+            if pname == "vswr" and kind in REFLECTIONS and not isinstance(raw, (dict, list, tuple)):
+                # a plain number, or the block's own reflection: its response (reactive) or its file's S11/S22
+                own = REFLECTIONS[kind]
+                params.append({"path": "reflection", "label": "reflection", "kind": "choice", "optional": False,
+                               "enabled": True, "choices": ["vswr", own], "value": own if raw == own else "vswr"})
+                num = raw is not None and raw != own
+                params.append({"path": "vswr", "label": "vswr", "kind": "number", "optional": True, "enabled": num,
+                               "value": parse_db(raw) if num else 1.5, "min": 1, "max": 10, "step": 0.05,
+                               "unit": ":1", "when": {"reflection": ["vswr"]}})
+                continue
             if pname == "vswr" and isinstance(raw, (dict, list, tuple)) or raw in ("file", "reactive"):
                 continue  # per-port, a table, or from a file: edit it in the netlist
             optional = p.default is None
@@ -600,6 +613,29 @@ def _snap_tone(t: dict, res: float) -> dict:
     return {"freq": fs}
 
 
+def _set_settings(d: dict, kv: dict) -> None:
+    st = dict(d.get("settings") or {})
+    for key, value in kv.items():
+        if key != "coherent":
+            raise KeyError(f"the viewers don't set {key!r}: edit settings in the netlist")
+        if value not in COHERENT:
+            raise ValueError(f"coherent: {value!r} isn't one of {', '.join(COHERENT)}")
+        if COHERENT[value] is None:
+            st.pop("coherent", None)
+        else:
+            st["coherent"] = COHERENT[value]
+    if st:
+        d["settings"] = st
+    else:
+        d.pop("settings", None)
+
+
+def coherent_name(d: dict) -> str:
+    """The netlist's settings.coherent as the viewers name it."""
+    v = (d.get("settings") or {}).get("coherent")
+    return "auto" if v is None else "coherent" if v else "power"
+
+
 def apply_edits(base: dict, edits: dict, resolution: float | None,
                 tone_freqs: dict | None = None) -> tuple[dict, dict]:
     """Copy of `base` with edits applied. Returns (netlist dict, snapped source frequencies).
@@ -607,9 +643,18 @@ def apply_edits(base: dict, edits: dict, resolution: float | None,
     d = copy.deepcopy(base)
     snapped = {}
     for block, kv in (edits or {}).items():
+        if block == "@settings":   # run settings ({"coherent": "auto" | "coherent" | "power"})
+            _set_settings(d, kv)
+            continue
         spec = d["blocks"].get(block)
         if spec is None:
             raise KeyError(f"no block {block!r}")
+        kv = dict(kv)
+        own = kv.pop("reflection", None)
+        if own in ("reactive", "file"):
+            kv["vswr"] = own                   # the number is hidden, and sent as None
+        elif own == "vswr" and spec.get("vswr") in ("reactive", "file") and "vswr" not in kv:
+            kv["vswr"] = None
         for path, value in kv.items():
             _set_param(spec, path, value)
     for spec in d["blocks"].values():
@@ -710,7 +755,7 @@ class ViewerModel:
                 "probe": probe or ports[0], "resolution": self.default_resolution,
                 "file": str(self.source_path) if self.source_path else None,
                 "text": self.text, "format": self.format, "can_save": self.source_path is not None,
-                "schematic": schematic}
+                "coherent": coherent_name(self.base), "schematic": schematic}
 
     def edit(self, op: dict) -> dict:
         """Apply one schematic operation to the netlist text and rebuild.
@@ -920,6 +965,9 @@ class ViewerModel:
             tone_result = c.simulate(st)
             t_tone = time.perf_counter() - t_tone
             out["notes"] = [pll_line(p) for p in tone_result.plls.values() if p.locked]
+            # which tone solver ran: the coherent one tracks phase through reflections
+            out["coherent"] = bool(st.coherent or (st.coherent is None
+                                                   and any(b.needs_coherent for b in c.blocks.values())))
             tone_spec = tone_result.incident(probe) if incident else tone_result[probe]
             fund = fundamental_test(c)
             out["tone"] = [{"f": t.freq, "p": t.power_dbm, "label": t.label, "order": t.order, "fund": fund(t.vec)}
