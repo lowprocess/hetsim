@@ -1239,3 +1239,101 @@ def test_viewer_knows_the_noise_parameters():
     off = m.simulate({"probe": "vco.out", "solver": "tone", "rbw": 1e3, "params": {"lf": {"resistor_noise": True}},
                       "phase_noise": False})
     assert on["has_pn"] and on.get("skirts") and not off.get("skirts")
+
+
+# ---------------------------------------------------------------- the charge pump's output range
+def pumped(n, leakage_na=10, **pump):
+    """The synthesiser with its VCO centred on 2.5 V and a charge pump given by `pump`."""
+    return synth(n=n, pd=PhaseDetector(icp_ma=1, leakage_na=leakage_na, **pump),
+                 vco=VCO(f0="108MHz", kvco="5MHz", v0=2.5, fmin="98MHz", fmax="119MHz", power_dbm=10, name="LO",
+                         phase_noise=VCO_PN))
+
+
+def test_charge_pump_current_against_its_output_voltage():
+    pd = PhaseDetector(icp_ma=2, mismatch_pct=4, compliance_v=["0.5", 4.5], headroom_v=0.5)
+    assert pd.varies and pd.pump_at(2.5) == pytest.approx((2e-3, 0.04, 1, 1))
+    i, m, su, sd = pd.pump_at(4.25)                       # halfway into the top's headroom: the up pump at half
+    up, dn = 2e-3 * 1.02 * 0.5, 2e-3 * 0.98
+    assert (su, sd) == pytest.approx((0.5, 1)) and i == pytest.approx((up + dn) / 2) and m == pytest.approx((up - dn) / i)
+    assert pd.pump_at(0.6)[2:] == pytest.approx((1, 0.2)) and pd.pump_at(5)[2:] == (0, 1) and pd.pump_at(0)[2:] == (1, 0)
+    hard = PhaseDetector(compliance_v=[0.5, 4.5])         # no headroom: full current right up to the ends
+    assert hard.pump_at(4.49)[2:] == (1, 1) and hard.pump_at(4.5)[2:] == (0, 1)
+    table = PhaseDetector(mismatch_pct=[[4.5, 6], [0.5, -6], [2.5, 0]])
+    assert table.pump_at(3.5)[1] == pytest.approx(0.03) and table.pump_at(9)[1] == pytest.approx(0.06)
+    assert table.pump_at(None)[1] == pytest.approx(0) and table.varies and not PhaseDetector(mismatch_pct=3).varies
+    for bad in (dict(compliance_v=[4, 1]), dict(compliance_v=[0, 1], headroom_v=0.6), dict(headroom_v=-1),
+                dict(mismatch_pct=[[1, 250]])):
+        with pytest.raises(ValueError):
+            PhaseDetector(**bad)
+
+
+def test_loop_near_the_ends_of_the_pumps_range():
+    pump = dict(compliance_v=[0.5, 4.5], headroom_v=0.5)
+    mid = pumped(1100, **pump).pll("vco")                 # 2.9 V: the pump at full current, as if it had no limits
+    plain = pumped(1100).pll("vco")
+    assert mid.locked and mid.v_pump == pytest.approx(2.9) and mid.pump_share == (1, 1) and not mid.warnings
+    assert (mid.bandwidth, mid.phase_margin) == pytest.approx((plain.bandwidth, plain.phase_margin))
+    assert "2.900 V on the pump, which works from 0.5 to 4.5 V" in mid.summary()
+    # 4.3 V: the up pump has 40 % of its current; the filter stays as designed for all of it, so the loop narrows
+    top = pumped(1170, **pump).pll("vco")
+    assert top.locked and top.pump_share == pytest.approx((0.4, 1)) and top.pump[0] == pytest.approx(-0.6 / 0.7)
+    assert top.bandwidth < 0.8 * mid.bandwidth and top.phase_margin < mid.phase_margin
+    assert "up pump at 40 % of its current" in top.summary()
+    assert any("near the top of its range: its up pump has 40 % of its current" in w and "designed for 5 kHz" in w
+               for w in top.warnings)
+    # past the end of its range it can't hold the loop, and the VCO sits where the pump runs out
+    out = pumped(1180, **pump).pll("vco")
+    assert not out.locked and "needs 4.500 V from pd's charge pump, and its up pump has no current left" in out.reason
+    assert out.freq == pytest.approx(108e6 + 5e6 * 2.0) and out.vtune == pytest.approx(4.5)
+    low = pumped(1000, compliance_v=[1, 4.5]).pll("vco")
+    assert not low.locked and "needs 0.900 V" in low.reason and "down pump has no current left there: it drives 1 to 4.5 V" in low.reason
+    assert low.freq == pytest.approx(100.5e6)
+    assert pumped(1180).pll("vco").locked                 # without a range it locks there
+
+
+def test_mismatch_against_voltage_moves_the_spur_across_the_band():
+    """With an on time, mismatch is a charge per cycle: the reference spur follows the mismatch where the pump sits."""
+    def spur(n, m):
+        return pumped(n, leakage_na=0.001, mismatch_pct=m, on_time_ns=20).pll("vco").spurs()[0][1]
+    table = [[0.5, -8], [2.5, 0], [4.5, 8]]
+    assert spur(1080, table) < spur(1080, 2) - 20       # at 2.5 V the table has none
+    assert spur(1100, table) == pytest.approx(spur(1100, 1.6), abs=0.01)   # at 2.9 V it has 1.6 %
+    assert spur(1060, table) == pytest.approx(spur(1060, -1.6), abs=0.01)
+    p = pumped(1100, leakage_na=0.001, mismatch_pct=table, on_time_ns=20).pll("vco")
+    assert p.pump[0] == pytest.approx(0.016) and "mismatch 1.6 %" in p.summary()
+
+
+def test_transient_holds_the_pump_inside_its_range():
+    """The pump's own node, C1, is what its range limits: the transient models the network to see it."""
+    from hetsim.blocks.pll import ladder_state_space
+    for order in (1, 2, 3, 4):              # the state-space network is the filter
+        c = synth(lf=LoopFilter(order=order, bw="5kHz"))
+        lf = c["lf"]
+        c.pll("vco")
+        a, b, co, do, ci, di = ladder_state_space(order, lf.components())
+        f = np.array([100.0, 1e3, 1e4, 1e5])
+        h = np.array([co @ np.linalg.solve(2j * np.pi * fi * np.eye(len(b)) - a, b) + do for fi in f])
+        assert h == pytest.approx(lf.response(f), rel=1e-9)
+    p = pumped(1170, compliance_v=[0.5, 4.5], headroom_v=0.5).pll("vco")
+    assert p.network is not None
+    seen = []
+    p.pump_now = (lambda f: lambda v: (seen.append(v), f(v))[1])(p.pump_now)
+    t = p.transient(start="100MHz")
+    assert t.locked and max(seen) <= 4.5 + 1e-9 and t.vtune.max() <= 4.5 + 1e-9
+    free = pumped(1170).pll("vco").transient(start="100MHz")
+    assert free.vtune.max() > 5                             # without a range the pump's node runs far past it
+    assert t.freq.max() <= 118e6 + 1 and free.freq.max() > 118.9e6     # ...and so the VCO overshoots less
+
+
+def test_viewer_edits_the_pumps_range():
+    from hetsim.viewer import ViewerModel, describe
+    c = pumped(1100, compliance_v=[0.5, 4.5], headroom_v=0.5, mismatch_pct=[[0.5, -5], [4.5, 5]])
+    m = ViewerModel.from_circuit(c)
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(m.base)}["pd"]
+    assert (g["compliance_v.0"]["value"], g["compliance_v.1"]["value"], g["headroom_v"]["value"]) == (0.5, 4.5, 0.5)
+    assert g["compliance_v.1"]["unit"] == "V" and g["headroom_v"]["when"] == {"mode": ["pfd"]}
+    assert "mismatch_pct" not in g                         # a table: edited in the netlist
+    out = m.simulate({"probe": "vco.out", "solver": "tone", "params": {"pd": {"compliance_v.1": 3.0}}})
+    assert "2.900 V, near the top of its range: its up pump has 20 % of its current" in out["warnings"]
+    assert "dead zone" not in out["warnings"]
+    assert m.base["blocks"]["pd"]["compliance_v"] == [0.5, 4.5]          # the netlist itself is unchanged

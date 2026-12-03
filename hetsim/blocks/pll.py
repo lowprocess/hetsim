@@ -202,6 +202,13 @@ class PhaseDetector(Block):
         dead_zone_ps         (pfd) timing errors smaller than this make no pulse. Without something to
                              hold the error outside it (leakage, a fractional divider, noise) the
                              loop has no gain
+        compliance_v         (pfd) [low, high]: the pump's output voltage range. A loop that needs a
+                             tuning voltage outside it can't lock, and the VCO sits where the pump runs out
+        headroom_v           (pfd) inside each end of the compliance range, the pump that drives towards
+                             that end loses its current, linearly to none at the end: the up pump near the
+                             top, the down pump near the bottom. 0 (the default) is a hard edge
+        mismatch_pct may also be a table [[volts, percent], ...] against the pump's output voltage, as a
+        data sheet plots it; it is interpolated, and held flat past its ends.
 
     At `out`: for pfd, the ripple at the comparison frequency and its harmonics (leakage, and mismatch
     over the on time), and below it the lines a fractional-N divider makes (see hetsim.fracn); for
@@ -213,10 +220,10 @@ class PhaseDetector(Block):
     ripple_harmonics = 3
 
     def __init__(self, mode="pfd", icp_ma=1.0, kd=0.5, leakage_na=None, noise_floor_dbc_hz=None, mismatch_pct=None,
-                 on_time_ns=None, dead_zone_ps=None, vswr=None):
+                 on_time_ns=None, dead_zone_ps=None, compliance_v=None, headroom_v=None, vswr=None):
         super().__init__(mode=mode, icp_ma=icp_ma, kd=kd, leakage_na=leakage_na,
                          noise_floor_dbc_hz=noise_floor_dbc_hz, mismatch_pct=mismatch_pct, on_time_ns=on_time_ns,
-                         dead_zone_ps=dead_zone_ps, vswr=vswr)
+                         dead_zone_ps=dead_zone_ps, compliance_v=compliance_v, headroom_v=headroom_v, vswr=vswr)
         if mode not in PD_MODES:
             raise ValueError(f"phase detector mode must be one of {PD_MODES}, not {mode!r}")
         self.mode = mode
@@ -226,9 +233,27 @@ class PhaseDetector(Block):
             raise ValueError("icp_ma and kd must be positive")
         self.leak = float(leakage_na) * 1e-9 if leakage_na is not None else 0.0
         self.pn_floor = parse_db(noise_floor_dbc_hz) if noise_floor_dbc_hz is not None else None
+        self.mismatch_table = None
+        if isinstance(mismatch_pct, (list, tuple)):
+            pts = sorted((float(parse_si(v)), float(m) / 100) for v, m in mismatch_pct)
+            if not pts:
+                raise ValueError("mismatch_pct as a table needs at least one [volts, percent] point")
+            self.mismatch_table = (np.array([v for v, _ in pts]), np.array([m for _, m in pts]))
+            mismatch_pct = 100 * float(np.interp(np.mean(self.mismatch_table[0]), *self.mismatch_table))
         self.mismatch = float(mismatch_pct) / 100 if mismatch_pct is not None else 0.0
+        self.compliance = None
+        if compliance_v is not None:
+            lo, hi = (float(parse_si(v)) for v in compliance_v)
+            if not hi > lo:
+                raise ValueError(f"compliance_v must be [low, high] volts with high above low, not {compliance_v!r}")
+            self.compliance = (lo, hi)
+        self.headroom = float(parse_si(headroom_v)) if headroom_v is not None else 0.0
+        if self.headroom < 0 or (self.compliance and 2 * self.headroom > self.compliance[1] - self.compliance[0]):
+            raise ValueError("headroom_v can't be negative, or more than half the compliance range")
         self.on_time = float(on_time_ns) * 1e-9 if on_time_ns is not None else 0.0
         self.dead_zone = float(dead_zone_ps) * 1e-12 if dead_zone_ps is not None else 0.0
+        if self.mismatch_table is not None and np.any(np.abs(self.mismatch_table[1]) >= 2):
+            raise ValueError("mismatch_pct must be under 200")
         if abs(self.mismatch) >= 2 or self.on_time < 0 or self.dead_zone < 0:
             raise ValueError("mismatch_pct must be under 200, and on_time_ns and dead_zone_ps can't be negative")
         self.drive = []       # [(fraction of the comparison frequency, peak amps)]: set by hetsim.pll for a locked loop
@@ -239,19 +264,43 @@ class PhaseDetector(Block):
         """Whether the pump is anything but ideal: mismatched, with a dead zone or an on time."""
         return self.mode == "pfd" and bool(self.mismatch or self.dead_zone or self.on_time)
 
+    def pump_at(self, v: float | None) -> tuple[float, float, float, float]:
+        """The charge pump with v volts on its output: (mean current A, mismatch, up pump's share of its
+        current, down pump's share). Without a compliance range or a mismatch table it is the same everywhere."""
+        m = self.mismatch if self.mismatch_table is None or v is None else float(np.interp(v, *self.mismatch_table))
+        su = sd = 1.0
+        if self.compliance is not None and v is not None:
+            lo, hi = self.compliance
+            if self.headroom > 0:
+                su = min(max((hi - v) / self.headroom, 0.0), 1.0)
+                sd = min(max((v - lo) / self.headroom, 0.0), 1.0)
+            else:
+                su, sd = float(v < hi), float(v > lo)
+        up, dn = self.icp * (1 + m / 2) * su, self.icp * (1 - m / 2) * sd
+        mean = (up + dn) / 2
+        return mean, ((up - dn) / mean if mean > 0 else 0.0), su, sd
+
+    @property
+    def varies(self) -> bool:
+        """Whether the pump changes with its output voltage."""
+        return self.mode == "pfd" and (self.compliance is not None or self.mismatch_table is not None)
+
     @property
     def gain(self) -> float:
         """Detector gain: amps per radian (pfd) or volts per radian (mixer)."""
         return self.icp / (2 * math.pi) if self.mode == "pfd" else self.kd_v
 
-    def ripple(self, f_pd: float) -> list[tuple[float, float]]:
-        """What a locked detector puts on the tuning line besides DC: [(frequency, peak amps or volts)]."""
+    def ripple(self, f_pd: float, icp: float | None = None, mismatch: float | None = None) -> list[tuple[float, float]]:
+        """What a locked detector puts on the tuning line besides DC: [(frequency, peak amps or volts)].
+        icp and mismatch are the pump where it sits, if not its nominal ones."""
         if self.mode != "pfd":
             return [(2 * f_pd, self.kd_v)]
+        icp = self.icp if icp is None else icp
+        mismatch = self.mismatch if mismatch is None else mismatch
         # The pump makes up the leakage with a narrow pulse each cycle: every harmonic has twice the mean.
         # Mismatch over the on time puts in a charge the loop cancels with an opposite pulse right beside it:
         # a doublet, whose harmonic k is 2 pi k * mismatch * icp * (on time * f_pd)^2, in quadrature with the first
-        doublet = 2 * math.pi * abs(self.mismatch) * self.icp * (self.on_time * f_pd) ** 2
+        doublet = 2 * math.pi * abs(mismatch) * icp * (self.on_time * f_pd) ** 2
         out = [(k * f_pd, math.hypot(2 * self.leak, k * doublet)) for k in range(1, self.ripple_harmonics + 1)]
         return [(f, a) for f, a in out if a > 0]
 
@@ -324,6 +373,38 @@ def ladder_zpk(order: int, c: dict) -> tuple[np.ndarray, np.ndarray, float]:
     lead = den.coeffs[0]
     k = (1.0 / lead) * w0 ** (len(den.coeffs) - 2)            # d1's leading coefficient is 1
     return np.array([-w0]), poles, float(k)
+
+
+def ladder_state_space(order: int, c: dict):
+    """The passive charge-pump filter as a state-space model with its capacitor voltages as the states, driven
+    by the pump's current: (A, B, C_out, D_out, C_in, D_in), where the C and D rows give the output voltage and
+    the voltage on the pump's own node, which is what its compliance limits."""
+    caps = ["c2"] + (["c1"] if order >= 2 else []) + [k for k in ("c3", "c4")[:max(order - 2, 0)]]
+    ix = {k: i for i, k in enumerate(caps)}
+    n = len(caps)
+    a, b = np.zeros((n, n)), np.zeros(n)
+    c_in, d_in = np.zeros(n), 0.0
+    if order == 1:                    # the pump's node is C2 plus R2 times its current, and that is the output
+        b[ix["c2"]] = 1.0 / c["c2"]
+        c_in[ix["c2"]], d_in = 1.0, c["r2"]
+        return a, b, c_in.copy(), d_in, c_in, d_in
+
+    def flow(x, y, r):                # a resistor r from capacitor x's node to capacitor y's
+        i, j = ix[x], ix[y]
+        a[i, i] -= 1 / (r * c[x])
+        a[i, j] += 1 / (r * c[x])
+        a[j, j] -= 1 / (r * c[y])
+        a[j, i] += 1 / (r * c[y])
+    b[ix["c1"]] = 1.0 / c["c1"]
+    flow("c1", "c2", c["r2"])
+    if order >= 3:
+        flow("c1", "c3", c["r3"])
+    if order >= 4:
+        flow("c3", "c4", c["r4"])
+    c_in[ix["c1"]] = 1.0
+    c_out = np.zeros(n)
+    c_out[ix[{2: "c1", 3: "c3", 4: "c4"}[order]]] = 1.0
+    return a, b, c_out, 0.0, c_in, 0.0
 
 
 def passive_network(order: int, k: float, t2: float, poles: list[float]) -> dict | None:

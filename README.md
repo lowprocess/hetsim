@@ -417,7 +417,7 @@ print(pll.transient(start="98.7MHz").lock_time())
 | type | what it models |
 |---|---|
 | `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
-| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one |
+| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one, and `compliance_v` with `headroom_v` limits its output voltage |
 | `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one. `pole_ratio` (0.3) spaces a designed filter's extra poles, and `resistor_noise: false` leaves its resistors' thermal noise out |
 | `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N |
 | `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
@@ -554,10 +554,35 @@ ripple does, so its spurs come out of all three solvers, labelled as fractions o
 | `on_time_ns` | Both pumps conduct this long every cycle (the anti-backlash pulse). With mismatch that is a charge per cycle, which the loop cancels with a pulse beside it: a reference spur of 2π·k · mismatch · I · (on time · f_pd)² at harmonic k, so it matters at high comparison frequencies |
 | `dead_zone_ps` | Timing errors smaller than this make no pulse. With nothing to hold the error outside it the loop has no gain and is reported as not locked; leakage, the loop's own noise or a fractional divider's pattern hold it out, wholly or in part |
 
+| `compliance_v` | `[low, high]`: the voltage range the pump can drive. A channel that needs a tuning voltage outside it can't lock, and the VCO sits where the pump runs out |
+| `headroom_v` | Over this much at each end of the range, the pump driving towards that end loses its current, linearly to none: the up pump near the top, the down pump near the bottom. 0 is a hard edge |
+
+`mismatch_pct` may also be a table, `[[volts, percent], ...]`, against the pump's output voltage, as a
+data sheet plots it. The pump's voltage is the tuning voltage over any gain between the filter and the
+VCO, so set the VCO's `v0` to put the band where the pump is (`pll.v_pump`, `pll.pump_share`).
+
 The loop's integrator forces the pump's mean output to zero, which sets the standing phase offset the
 detector sits at (`pll.tau0`), and the bend or dead zone is felt around that point. The detector's
 gain there against the ideal is `pll.kappa`. A loop filter given by `bw` is designed for that gain;
-one given by components gets a narrower loop. The lock transient uses the same characteristic.
+one given by components gets a narrower loop. A pump that has lost current near the end of its range
+is the exception: the filter is designed for its full current, as a real one is, so the loop narrows
+there. The lock transient uses the same characteristic. It models the filter's network itself, so the
+pump sees the voltage on its own node, which runs ahead of the tuning voltage while it charges, and
+never takes it past the end of the range.
+
+Across the band of `examples/pll_example.py`'s synthesiser, with a 5 V pump (0.5 to 4.5 V, 0.6 V of
+headroom, mismatch from −6 % to +6 % across the range, 2 ns on time):
+
+| Channel | Pump voltage | Up / down pump | Mismatch | Loop | Reference spur | Lock, 1 MHz hop |
+|---|---|---|---|---|---|---|
+| 97 MHz | 0.30 V | | | not locked: past the pump's range | | |
+| 99 MHz | 0.70 V | 100 % / 33 % | +96 % | 3.54 kHz, 48° | −78.9 dBc | 740 µs |
+| 108 MHz | 2.50 V | 100 % / 100 % | 0 % | 5 kHz, 50° | −83.8 dBc | 475 µs |
+| 117 MHz | 4.30 V | 33 % / 100 % | −96 % | 3.54 kHz, 48° | −77.4 dBc | 545 µs |
+| 118 MHz | 4.50 V | | | not locked: past the pump's range | | |
+
+The VCO tunes 96 to 122 MHz, but the pump holds only 98 to 118 MHz, and the last megahertz at each
+end has a narrower loop and stronger spurs.
 
 For 48.2517 × 50 MHz with a 100 kHz loop, from `examples/pll_example.py`:
 
@@ -706,7 +731,7 @@ and a `divider` makes a prescaled or half-rate LO. These three take the stronges
 their carrier, and they limit: other tones near it count as its phase modulation and scale with it,
 a pair of sidebands in full and a lone one by half on each side.
 
-**What isn't modelled:** the pump's voltage compliance, modulator dither and seeds (every
+**What isn't modelled:** modulator dither and seeds (every
 accumulator starts at zero), a fractional divider with another divider or a mixer between it and the
 detector, and noise above half the comparison frequency folding back into the loop. The lock
 transient is averaged over comparison cycles, so it is smoother than a real one in a loop wider

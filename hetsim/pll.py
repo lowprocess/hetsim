@@ -307,6 +307,11 @@ class PLL:
     kappa: float = 1.0               # the detector's gain at its operating point, against the ideal
     tau0: float = 0.0                # static phase offset at the detector, seconds
     pump: tuple = (0.0, 0.0, 0.0)    # the charge pump as it is: (mismatch, dead zone s, standing current A)
+    v_pump: float | None = None      # volts on the charge pump's output where the loop sits
+    pump_share: tuple = (1.0, 1.0)   # the up and down pumps' shares of their current there (compliance)
+    compliance: tuple | None = None  # the pump's output range, volts
+    pump_now: object = field(default=None, repr=False, compare=False)   # v -> (current, mismatch, standing): the transient's pump
+    network: tuple | None = None     # (order, components) of a passive loop filter, for the pump's own node in the transient
     feedback_text: str = ""          # an offset loop's feedback, in words
     mode: str = "pfd"
     sampled: bool = False            # the detector compares once a cycle, so the loop gain has images (a pfd)
@@ -542,8 +547,15 @@ class PLL:
         sub = max(1, int(math.ceil(t_end / steps * bw * 200)))      # at least 200 steps per 1 / bandwidth
         sub = min(sub, max(1, 400000 // steps))
         h = t_end / (steps * sub)
+        pump_now = self.pump_now if self.mode == "pfd" else None   # a pump whose current follows its output voltage
+        ladder = None
+        if pump_now is not None and self.network:      # the network itself, so the pump sees its own node's voltage
+            from .blocks.pll import ladder_state_space
+            ladder = ladder_state_space(*self.network)
         if self.zpk is None:       # no loop filter: the detector's voltage is the tuning voltage
             a, b, c, d = np.zeros((0, 0)), np.zeros((0, 1)), np.zeros((1, 0)), np.ones((1, 1))
+        elif ladder is not None:
+            a, b, c, d = ladder[0], ladder[1][:, None], ladder[2][None, :], np.array([[ladder[3]]])
         else:
             z, p, k = self.zpk
             a, b, c, d = (np.real(np.atleast_2d(m)) for m in zpk2ss(np.asarray(z, complex), np.asarray(p, complex), k))
@@ -551,7 +563,9 @@ class PLL:
         g = self.path_gain
         v_start = self.v0 + (f_start - self.f0) / self.kv
         x = np.zeros(ns)
-        if ns:
+        if ladder is not None:     # at rest every capacitor holds the starting voltage
+            x = np.full(ns, v_start / g)
+        if ns and ladder is None:
             # the filter at rest with its output at the starting voltage: its integrator holds it
             w, vecs = np.linalg.eig(a)
             null = np.real(vecs[:, np.argmin(np.abs(w))])
@@ -559,6 +573,7 @@ class PLL:
             if abs(gain) < 1e-300:
                 raise PLLError("the loop filter can't hold a tuning voltage (no integrator)")
             x = null * (v_start / gain)
+        if ns:
             m = np.zeros((ns + 1, ns + 1))
             m[:ns, :ns], m[:ns, ns] = a * h, b[:, 0] * h
             e = expm(m)
@@ -570,6 +585,13 @@ class PLL:
         n, kv, f0, v0, target = self.n, self.kv, self.f0, self.v0, self.target
         mismatch, dz, standing = self.pump
         dz *= self.f_pd                 # the dead zone, in cycles
+        c_in, d_in = (ladder[4], ladder[5]) if ladder is not None else (None, None)
+        rails = self.compliance if ladder is not None else None
+        u = 0.0
+
+        def v_pump(x_, u_):
+            """Volts on the pump's own node: the network's first capacitor, or the output without the network."""
+            return float(c_in @ x_) + d_in * u_ if c_in is not None else v_now / g
         lo = -math.inf if self.fmin is None else self.fmin
         hi = math.inf if self.fmax is None else self.fmax
 
@@ -625,6 +647,8 @@ class PLL:
         slips = 0
         for i in range(1, steps + 1):
             for _ in range(sub):
+                if pump_now is not None:
+                    kd_full, mismatch, standing = pump_now(v_pump(x, u))
                 w0 = two_pi * (target - f_now) / n
                 # predictor: the error's rate from where the VCO is; corrector: the mean of that and where it gets to
                 u, _, _ = mean_drive(err, err + w0 * h)
@@ -633,7 +657,16 @@ class PLL:
                 u, err, slipped = mean_drive(err, err + (w0 + two_pi * (target - fp) / n) * h / 2)
                 slips += slipped
                 if ns:
-                    x = ad @ x + bd * u
+                    xn = ad @ x + bd * u
+                    if rails is not None:      # the pump can't take its own node past the ends of its range
+                        vp = float(c_in @ xn) + d_in * u
+                        if (vp > rails[1] and u > 0) or (vp < rails[0] and u < 0):
+                            free = float(c_in @ (ad @ x))
+                            per = float(c_in @ bd) + d_in
+                            edge = rails[1] if vp > rails[1] else rails[0]
+                            u = min(max((edge - free) / per, min(u, 0.0)), max(u, 0.0)) if per else 0.0
+                            xn = ad @ x + bd * u
+                    x = xn
                 f_now, v_now = vco_freq(x, u)
             fs[i], vs[i], es[i] = f_now, v_now, err
         if not pfd:         # a mixer-type detector's error runs on: every turn of it is a cycle slipped
@@ -665,6 +698,11 @@ class PLL:
             rows.append(("detector", f"charge pump {fmt_si(self.kd0 * 2 * math.pi, 'A')} ({fmt_si(self.kd0, 'A')}/rad)"
                          if self.mode == "pfd" else f"mixer type, {self.kd:.4g} V/rad"))
             mismatch, dz, _ = self.pump
+            if self.compliance is not None and self.v_pump is not None:
+                su, sd = self.pump_share
+                weak = [f"{side} pump at {100 * x:.0f} % of its current" for side, x in (("up", su), ("down", sd)) if x < 1]
+                rows.append(("", f"{self.v_pump:.3f} V on the pump, which works from {self.compliance[0]:g} to "
+                                 f"{self.compliance[1]:g} V" + (": " + ", ".join(weak) if weak else "")))
             if mismatch or dz or abs(self.kappa - 1) > 1e-6 or abs(self.tau0) > 1e-15:
                 parts = [f"mismatch {100 * mismatch:.3g} %" if mismatch else "", f"dead zone {dz * 1e12:.4g} ps" if dz else ""]
                 rows.append(("", ", ".join(x for x in parts if x) + (": " if mismatch or dz else "") +
@@ -1029,13 +1067,34 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
                     f"{pd_name} gives a {'current' if current else 'voltage'}" +
                     ("" if current else ": give it r1, or bw and a phase margin"))
 
+    # the charge pump where the loop needs it: its current can fall near the ends of its output range
+    v_pump = (vco.v0 + (target - vco.f0) / vco.kv) / gain if current and gain else None
+    icp_op, m_op, su, sd = pd.pump_at(v_pump) if current else (pd.icp, 0.0, 1.0, 1.0)
+    railed = current and pd.compliance is not None and min(su, sd) <= 1e-6
+    if railed:                  # it can't hold there: analyse the loop as it would be inside the range
+        icp_op, m_op = pd.icp, pd.mismatch
+    pump_scale = icp_op / pd.icp if current else 1.0
+    pll.kd = pd.gain * pump_scale
+    if current and pd.compliance is not None:
+        pll.v_pump, pll.pump_share, pll.compliance = v_pump, (su, sd), pd.compliance
+    if current and pd.varies:
+        def pump_now(v, pd=pd, f_pd=f_pd):
+            i, m, _, _ = pd.pump_at(v)
+            return i, m, i * m * pd.on_time * f_pd - pd.leak
+        pll.pump_now = pump_now
+
     def close_loop():
+        held = pll.kd
+        pll.kd = held / pump_scale       # a designed filter is designed for the pump's full current
         if lf is not None:
             lf.configure(pll.loop_gain, current)
             pll.zpk = lf.zpk
         if lf is not None and lf.designed and pll.sampled and lf.bw > 1e-4 * f_pd:
             _aim_sampled(pll, lf, current)
         else:
+            pll._margins()
+        pll.kd = held
+        if pump_scale != 1.0:            # ...and runs with the current there is where the loop sits
             pll._margins()
 
     close_loop()
@@ -1048,7 +1107,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     # a fractional-N divider's pattern and the charge pump as it is (hetsim.fracn)
     drive = None
     frac = [circuit.blocks[b] for b in passed if circuit.blocks[b].kind == "divider" and circuit.blocks[b].timing_error()]
-    if current and (frac or pd.real or pd.leak):
+    if current and (frac or pd.real or pd.leak or m_op):
         from .fracn import detector_drive
         error, repeats, f_in = np.zeros(1), True, f_pd
         if frac:
@@ -1065,9 +1124,9 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
                                  f", fraction {div.n % 1}" + (f" of modulus {div.modulus}" if div.modulus else "") +
                                  (f", repeating every {len(error)} cycles" if repeats else ", not repeating"))
         jitter = 0.0
-        for _ in range(3 if pd.dead_zone or pd.mismatch else 1):
+        for _ in range(3 if pd.dead_zone or m_op else 1):
             # kept on the detector, which the viewers keep between updates: a long pattern takes a few ms each time
-            key = (pd.icp, f_pd, f_in, id(error), repeats, pd.mismatch, pd.on_time, pd.dead_zone, pd.leak,
+            key = (icp_op, f_pd, f_in, id(error), repeats, m_op, pd.on_time, pd.dead_zone, pd.leak,
                    float(f"{jitter:.4g}"), pll.zpk and (tuple(pll.zpk[0]), tuple(pll.zpk[1])), pll.bandwidth)
             cache = pd.__dict__.setdefault("_drives", {})
             drive = cache.get(key)
@@ -1075,23 +1134,27 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
                 if len(cache) > 16:
                     cache.clear()
                 reach = (lambda f: pll.closed_loop(f)) if pll.bandwidth else None     # which lines get to the VCO
-                drive = cache[key] = detector_drive(pd.icp, f_pd, f_in, error, repeats, pd.mismatch, pd.on_time,
+                drive = cache[key] = detector_drive(icp_op, f_pd, f_in, error, repeats, m_op, pd.on_time,
                                                     pd.dead_zone, pd.leak, jitter, reach)
             pll.kappa, pll.tau0 = drive.kappa, drive.tau0
-            pll.kd = pd.gain * max(drive.kappa, 1e-12)
+            pll.kd = pd.gain * pump_scale * max(drive.kappa, 1e-12)
             close_loop()
-            if not (pd.dead_zone or pd.mismatch) or pll.bandwidth is None:
+            if not (pd.dead_zone or m_op) or pll.bandwidth is None:
                 break
             _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, lf=lf, dividers=div_noise)   # the loop's own noise smooths the pump's bend
             jitter = _detector_jitter(pll)
-        pll.pump = (pd.mismatch, pd.dead_zone, (pd.icp * pd.mismatch) * pd.on_time * f_pd - pd.leak)
+        pll.pump = (m_op, pd.dead_zone, (icp_op * m_op) * pd.on_time * f_pd - pd.leak)
     pll.filter_text = _filter_text(lf)
+    if pll.pump_now is not None and lf is not None:
+        parts = lf.components()
+        if parts and all(k in parts for k in ("r2", "c2")) and "r1" not in parts:
+            pll.network = (lf.order, parts)
     if lf is not None and lf.designed:
         tiny = [k.upper() for k, v in lf.components().items() if k[0] == "c" and v < 1e-12]
         if tiny:
             pll.warnings.append(f"{lf.name}'s passive network needs {' and '.join(tiny)} below 1 pF, less than the stray "
                                 "capacitance around them: more pump current, less phase margin or a lower order raises them")
-    pll.ripple = pd.ripple(f_pd) + ([(float(part) * f_pd, a) for part, a in drive.lines] if drive else [])
+    pll.ripple = pd.ripple(f_pd, icp_op, m_op) + ([(float(part) * f_pd, a) for part, a in drive.lines] if drive else [])
 
     in_range = (vco.fmin is None or target >= vco.fmin) and (vco.fmax is None or target <= vco.fmax)
     if not in_range:
@@ -1099,6 +1162,13 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
         edge = "top" if target > pll.freq else "bottom"
         pll.reason = f"the loop wants {fmt_freq(target, 10)}, outside the VCO's range"
         pll.warnings.append(f"not locked: {pll.reason}; it sits at the {edge} of it, {fmt_freq(pll.freq, 10)}")
+    elif railed:
+        lo, hi = pd.compliance
+        rail = hi if v_pump >= hi - pd.headroom else lo
+        pll.freq = vco.clamp(vco.f0 + vco.kv * (rail * gain - vco.v0))
+        pll.reason = (f"the loop needs {v_pump:.3f} V from {pd_name}'s charge pump, and its "
+                      f"{'up' if rail == hi else 'down'} pump has no current left there: it drives {lo:g} to {hi:g} V")
+        pll.warnings.append(f"not locked: {pll.reason}; the VCO sits where the pump runs out, {fmt_freq(pll.freq, 10)}")
     elif pll.kappa < 1e-3:
         pll.freq = target
         pll.reason = (f"the detector's dead zone of {pd.dead_zone * 1e12:.4g} ps swallows the loop: nothing here moves "
@@ -1132,7 +1202,13 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
                                 ("the bandwidth, margin and noise here allow for the detector comparing once a cycle, "
                                  "but the lock transient is averaged over cycles and is smoother than the real one"
                                  if pll.sampled else "the lock transient's averaged model is doubtful there"))
-        if pll.kappa < 0.5:
+        if min(su, sd) < 1:
+            side = "up" if su < sd else "down"
+            pll.warnings.append(f"the charge pump is {v_pump:.3f} V, near the {'top' if side == 'up' else 'bottom'} of its "
+                                f"range: its {side} pump has {100 * min(su, sd):.0f} % of its current, and the loop is "
+                                f"{fmt_freq(pll.bandwidth, 3)} wide with {pll.phase_margin:.0f}° of margin" +
+                                (f" where the filter was designed for {fmt_freq(lf.bw, 3)}" if lf is not None and lf.designed else ""))
+        if pll.kappa < 0.5 and pd.dead_zone:
             pll.warnings.append(f"the detector's dead zone leaves it {-20 * math.log10(pll.kappa):.0f} dB short of its "
                                 "gain: the phase error sits inside it most of the time")
     if offset_loop:

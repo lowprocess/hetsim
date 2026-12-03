@@ -32,7 +32,7 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `Splitter` | `splitter` | 2-way splitter or combiner |
 | `Load` | `load` | Termination |
 | `VCO` | `vco` | Tuned oscillator: `f0`, `kvco`, range, harmonics, phase noise, FM from its `tune` port |
-| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple, a noise floor, pump mismatch, on time and dead zone |
+| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple, a noise floor, pump mismatch (or a table of it against voltage), on time, dead zone, and an output range (`compliance_v`, `headroom_v`). `pump_at(v)` is the pump at an output voltage |
 | `LoopFilter` | `loop_filter` | Order 1 to 4, designed from bandwidth and phase margin or given by components. `components()` is a designed filter's passive network, `noise_voltage(f)` its resistors' noise at the tuning pin (`resistor_noise=False` leaves it out) |
 | `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8`. Fractional n with a MASH modulator (`sd_order`). `floor_dbc_hz` is its output's phase-noise floor |
 | `Multiplier` | `multiplier` | Frequency × n, conversion loss or fixed output, other harmonics |
@@ -53,6 +53,7 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `Spectrum.table(...)` | A text table |
 | `Result.plls`, `TDResult.plls` | `{VCO name: PLL}` for the loops in the circuit |
 | `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |
+| `PLL.v_pump`, `pump_share`, `compliance` | The charge pump's output voltage where the loop sits, and the up and down pumps' shares of their current there |
 | `PLL.kappa`, `tau0`, `modulator`, `offset`, `feedback` | The detector's gain and standing offset with a real pump, the fractional-N modulator, and an offset loop's feedback |
 | `PLL.open_loop(f)`, `closed_loop(f)`, `error(f)` | The loop's gain, lowpass and highpass. With a charge-pump detector (`PLL.sampled`) the gain includes its images at multiples of the comparison frequency; `open_loop(f, sampled=False)` leaves them out |
 | `PLL.line_gain(f)` | What the loop leaves of a line its own detector makes: 1 / (1 + loop gain), and all of it at multiples of the comparison frequency |

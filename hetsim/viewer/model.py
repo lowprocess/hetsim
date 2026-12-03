@@ -23,7 +23,7 @@ from ..blocks import REGISTRY, SPUR_PRESETS
 from ..blocks.sources import MODES, SPACINGS, SWEEP_POINTS, WIDEBAND_POINTS, ToneSpec, parse_band, parse_phase_noise
 from ..circuit import Settings
 from ..netlist import from_dict, to_dict
-from ..units import fmt_freq, parse_db, parse_freq
+from ..units import fmt_freq, parse_db, parse_freq, parse_si
 
 FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco"}
 CHOICES = {
@@ -42,7 +42,7 @@ SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
 INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus"}
 UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "", "v0": "V", "icp_ma": "mA",
          "kd": "V/rad", "leakage_na": "nA", "noise_floor_dbc_hz": "dBc/Hz", "pole_ratio": "", "duty": "",
-         "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps",
+         "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps", "headroom_v": "V",
          "floor_dbc_hz": "dBc/Hz"}
 
 # what File > New starts from: the smallest circuit the model accepts, to build on
@@ -87,7 +87,7 @@ RANGES = {
     "duty": (0.05, 0.95, 0.01, 0.5), "max_harmonic": (1, 100, 1, 5), "slope_db": (0, 10, 0.1, 0),
     "pulse_width_ps": (1, 100000, 1, 100),
     "sd_order": (1, 3, 1, 3), "modulus": (2, 65536, 1, 1000), "mismatch_pct": (0, 30, 0.1, 5),
-    "on_time_ns": (0, 10, 0.05, 2), "dead_zone_ps": (0, 1000, 1, 50),
+    "on_time_ns": (0, 10, 0.05, 2), "dead_zone_ps": (0, 1000, 1, 50), "headroom_v": (0, 2, 0.01, 0.3),
 }
 ISO = (0, 100, 0.5, 40)
 SWEEP_BUDGET_S = 0.5   # time the viewer spends on a band sweep per update (automatic steps)
@@ -452,6 +452,15 @@ def describe(d: dict) -> list[dict]:
             optional = p.default is None
             enabled = raw is not None
             entry = {"path": pname, "label": pname, "optional": optional, "enabled": enabled}
+            if pname == "compliance_v":    # the pump's output range: its two ends, when the netlist gives one
+                if isinstance(raw, (list, tuple)) and len(raw) == 2:
+                    for i, end in enumerate(("low", "high")):
+                        params.append({"path": f"compliance_v.{i}", "label": f"compliance {end}", "optional": False,
+                                       "enabled": True, "kind": "number", "value": float(parse_si(raw[i])),
+                                       "min": -5, "max": 30, "step": 0.05, "unit": "V", "when": {"mode": ["pfd"]}})
+                continue
+            if isinstance(raw, (list, tuple)) and pname != "phase_noise":
+                continue  # a table (a pump's mismatch against voltage): edit it in the netlist
             if pname == "phase_noise":     # a VCO's free-running profile: the same editor as a source tone's
                 pn = parse_phase_noise(raw)
                 entry.update(kind="pn", label="phase noise", value=[list(x) for x in pn] if pn else PN_EXAMPLE)
@@ -495,7 +504,7 @@ def describe(d: dict) -> list[dict]:
                             else "dBm" if pname.endswith("_dbm") else "dB")
                     entry.update(kind="number", value=v, min=min(lo, v), max=max(hi, v), step=step, unit=unit)
                 if kind == "phase_detector" and pname in ("icp_ma", "leakage_na", "kd", "mismatch_pct", "on_time_ns",
-                                                           "dead_zone_ps"):
+                                                           "dead_zone_ps", "headroom_v"):
                     entry["when"] = {"mode": ["mixer"] if pname == "kd" else ["pfd"]}
                 if kind == "loop_filter" and pname == "pole_ratio":
                     entry["when"] = {"order": [3, 4]}
@@ -516,6 +525,10 @@ def _set_param(spec: dict, path: str, value) -> None:
         lo, hi = _limit_values(path, rng)
         value = min(max(value, lo), hi)
     keys = path.split(".")
+    if len(keys) == 2 and keys[1].isdigit() and isinstance(spec.get(keys[0]), list):   # one end of a pair
+        spec[keys[0]] = list(spec[keys[0]])
+        spec[keys[0]][int(keys[1])] = value
+        return
     if keys[0] != "tones":
         if value is None:
             spec.pop(path, None)

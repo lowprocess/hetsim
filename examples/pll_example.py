@@ -12,15 +12,16 @@ from hetsim.units import fmt_freq
 HERE = Path(__file__).parent
 
 
-def synthesiser(n=1107, order=3, bw="5kHz", margin=50):
-    """10 MHz reference / 100 -> 100 kHz at the detector; the VCO locks at n x 100 kHz."""
+def synthesiser(n=1107, order=3, bw="5kHz", margin=50, pump=None):
+    """10 MHz reference / 100 -> 100 kHz at the detector; the VCO locks at n x 100 kHz. pump: more for the
+    phase detector, and the VCO is then centred on 2.5 V of tuning voltage, as a 5 V charge pump would want."""
     c = Circuit("synthesiser")
     c.add("ref", Source(tones=[{"name": "REF", "freq": "10MHz", "power": 0,
                                 "phase_noise": [["100Hz", -125], ["1kHz", -145], ["10kHz", -155], ["1MHz", -158]]}]))
     c.add("rdiv", Divider(n=100))
-    c.add("pfd", PhaseDetector(mode="pfd", icp_ma=1, leakage_na=2, noise_floor_dbc_hz=-218))
+    c.add("pfd", PhaseDetector(mode="pfd", icp_ma=1, leakage_na=2, noise_floor_dbc_hz=-218, **(pump or {})))
     c.add("lf", LoopFilter(order=order, bw=bw, phase_margin_deg=margin))
-    c.add("vco", VCO(f0="108MHz", kvco="5MHz", fmin="96MHz", fmax="122MHz", power_dbm=10, name="LO",
+    c.add("vco", VCO(f0="108MHz", kvco="5MHz", fmin="96MHz", fmax="122MHz", power_dbm=10, name="LO", v0=2.5 if pump else 0,
                      phase_noise=[["1kHz", -70], ["10kHz", -95], ["100kHz", -118], ["1MHz", -140], ["10MHz", -155]]))
     c.add("split", Splitter())
     c.add("ndiv", Divider(n=n))
@@ -69,6 +70,28 @@ def fractional():
               f"{ref:>14}  {p.integrated_noise()[0]:>8.2f}°")
 
 
+# a 5 V charge pump: it drives 0.5 to 4.5 V, its pumps lose current over the last 0.6 V at each end, and the up
+# pump's excess over the down pump grows with the voltage, as a data sheet's curve does
+REAL_PUMP = dict(compliance_v=[0.5, 4.5], headroom_v=0.6, on_time_ns=2,
+                 mismatch_pct=[[0.5, -6], [1.5, -1], [2.5, 0], [3.5, 1], [4.5, 6]])
+
+
+def across_the_band():
+    print("\nAcross the band, with a 5 V charge pump (0.5 to 4.5 V) and the filter designed for its full current:")
+    print(f"{'channel':>10}  {'tuning':>7}  {'up':>5}  {'down':>5}  {'mismatch':>8}  {'bandwidth':>10}  {'margin':>6}  "
+          f"{'spur at 100 kHz':>16}  {'lock, 1 MHz hop':>16}")
+    for n in (970, 990, 1010, 1080, 1150, 1170, 1180, 1200):
+        p = synthesiser(n=n, pump=REAL_PUMP).pll("vco")
+        su, sd = p.pump_share
+        if not p.locked:
+            print(f"{fmt_freq(n * 1e5, 5):>10}  {p.v_pump:>5.2f} V  not locked: the pump can't reach it")
+            continue
+        lock = p.transient(start=(n - 10) * 1e5, duration=0.01).lock_time()      # from the channel 1 MHz below
+        lock = "never" if lock is None else f"{lock * 1e6:.0f} µs"
+        print(f"{fmt_freq(n * 1e5, 5):>10}  {p.v_pump:>5.2f} V  {100 * su:>4.0f}%  {100 * sd:>4.0f}%  {100 * p.pump[0]:>6.1f} %  "
+              f"{fmt_freq(p.bandwidth, 3):>10}  {p.phase_margin:>5.0f}°  {p.spurs()[0][1]:>12.1f} dBc  {lock:>16}")
+
+
 def main():
     c = synthesiser()
     r = c.simulate()
@@ -93,6 +116,7 @@ def main():
         print(f"{fmt_freq(bw):>10}  {p.spurs()[0][1]:>12.1f} dBc  {lock * 1e6:>6.0f} µs  {p.phase_noise(1e3):>9.1f} dBc/Hz"
               f"  {p.phase_noise(1e4):>10.1f}  {p.integrated_noise()[0]:>8.2f}°")
 
+    across_the_band()
     fractional()
 
     try:
