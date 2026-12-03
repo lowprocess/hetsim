@@ -16,8 +16,11 @@ Match: the same trace ends where it started. A port's reflection is the gain bac
 with its wire cut. Adding bounces in power gives the typical value, adding them in amplitude the
 worst case, and adding them with the phases of lines and filters the actual complex reflection.
 
+A block with a flicker_corner adds its own noise raised by 1 + corner / f, at the frequency of the port
+it leaves: an amplifier's at its output frequency, a mixer's at the IF (which matters near DC).
+
 Not included: LO wideband noise converted by the mixer (phase noise has analysis.phase_noise_skirts),
-and shot or flicker noise beyond what nf_db says.
+and shot noise beyond what nf_db says.
 """
 from __future__ import annotations
 

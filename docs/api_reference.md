@@ -20,8 +20,8 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | Class | Netlist type | Models |
 |---|---|---|
 | `Source` | `source` | CW, tuned, swept and wideband tones, harmonics, phase noise |
-| `Mixer` | `mixer` | Conversion, isolation, spur tables, IM, `nf_db`. LO harmonics carry a switching waveform's signs; `conversion_peak()` is the peak of that waveform, at most 1 for a passive mixer |
-| `Amplifier` | `amplifier` | Gain, intercepts, Rapp compression, reverse isolation, `nf_db` |
+| `Mixer` | `mixer` | Conversion, isolation, spur tables, IM, `nf_db`, `flicker_corner`. LO harmonics carry a switching waveform's signs; `conversion_peak()` is the peak of that waveform, at most 1 for a passive mixer |
+| `Amplifier` | `amplifier` | Gain, intercepts, Rapp compression, reverse isolation, `nf_db`, `flicker_corner` (1/f) |
 | `Filter` | `filter` | Analytic Butterworth, Chebyshev, elliptic and Bessel responses |
 | `IdealFilter` | `ideal_filter` | Brick wall |
 | `SParamFilter` | `sparam` | A Touchstone `.s2p` file |
@@ -32,9 +32,9 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `Splitter` | `splitter` | 2-way splitter or combiner |
 | `Load` | `load` | Termination |
 | `VCO` | `vco` | Tuned oscillator: `f0`, `kvco`, range, harmonics, phase noise, FM from its `tune` port |
-| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple, a noise floor, pump mismatch (or a table of it against voltage), on time, dead zone, and an output range (`compliance_v`, `headroom_v`). `pump_at(v)` is the pump at an output voltage |
+| `PhaseDetector` | `phase_detector` | Charge-pump PFD or mixer type, with leakage ripple, a noise floor and its 1/f corner (`flicker_corner`), pump mismatch (or a table of it against voltage), on time, dead zone, and an output range (`compliance_v`, `headroom_v`). `pump_at(v)` is the pump at an output voltage |
 | `LoopFilter` | `loop_filter` | Order 1 to 4, designed from bandwidth and phase margin or given by components. `components()` is a designed filter's passive network, `noise_voltage(f)` its resistors' noise at the tuning pin (`resistor_noise=False` leaves it out) |
-| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8`. Fractional n with a MASH modulator (`sd_order`, `modulus`, `seed`, `dither`). `floor_dbc_hz` is its output's phase-noise floor |
+| `Divider` | `divider` | Frequency ÷ n, square-wave harmonics; labels become fractions such as `LO/8`. Fractional n with a MASH modulator (`sd_order`, `modulus`, `seed`, `dither`). `floor_dbc_hz` is its output's phase-noise floor, `flicker_corner` its 1/f corner |
 | `Multiplier` | `multiplier` | Frequency × n, conversion loss or fixed output, other harmonics |
 | `CombGenerator` | `comb` | Every harmonic, with a slope or a pulse-width envelope |
 | `Detector`, `XYPlot` | `detector`, `xyplot` | Power reading and X/Y display, for the desktop app (import from `hetsim.blocks`) |

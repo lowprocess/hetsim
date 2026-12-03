@@ -1194,6 +1194,29 @@ def test_loop_filter_resistors_add_noise():
     assert "filter" not in synth(lf=LoopFilter(order=3, bw="5kHz", pole_ratio=1)).pll("vco").noise
 
 
+def test_flicker_corners_on_detector_and_divider():
+    """Below a corner the floor rises 10 dB a decade: by 1 + corner / offset, through the same loop lowpass."""
+    flat = synth(pd=PhaseDetector(icp_ma=1, noise_floor_dbc_hz=-215)).pll("vco")
+    pink = synth(pd=PhaseDetector(icp_ma=1, noise_floor_dbc_hz=-215, flicker_corner="10kHz")).pll("vco")
+    f = pink.offsets
+    rise = 10 * np.log10(1 + 10e3 / f)
+    assert pink.noise["detector"] == pytest.approx(flat.noise["detector"] + rise, abs=1e-9)
+    assert pink.phase_noise(100, "detector") - flat.phase_noise(100, "detector") == pytest.approx(10 * math.log10(101), abs=0.05)
+    assert pink.integrated_noise()[0] > flat.integrated_noise()[0]
+
+    def div(corner):
+        c = synth()
+        c.replace("ndiv", Divider(n=1107, floor_dbc_hz=-150, flicker_corner=corner))
+        c.replace("rdiv", Divider(n=100, floor_dbc_hz=-150))
+        return c.pll("vco")
+    a, b = div(None), div("1kHz")
+    # only one of the two dividers has a corner: the sum of a rising and a flat floor
+    want = 10 * np.log10((2 + 1e3 / a.offsets) / 2)
+    assert b.noise["divider"] - a.noise["divider"] == pytest.approx(want, abs=1e-9)
+    with pytest.raises(ValueError, match="positive frequency"):
+        Divider(n=2, floor_dbc_hz=-150, flicker_corner=-1)
+
+
 def test_divider_noise_floor():
     """A divider's output has a floor of its own. At the detector it is one more input: the loop multiplies it by N
     inside its bandwidth, whichever side it came in on."""

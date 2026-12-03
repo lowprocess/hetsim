@@ -63,7 +63,7 @@ antenna, and how a second LO's leakage comes back through the first IF. A port's
 |---|---|
 | `source` | CW tones, optional harmonics (`harmonics_dbc`); an antenna, a generator or an LO |
 | `mixer` | ports `rf`, `lo`, `if`. Ideal multiplier by default (LO ± RF, nothing else). Optional: conversion loss, LO→RF, LO→IF, RF→IF and RF→LO isolation, IIP3, IIP2, m×n spur table, nominal LO drive (warns if off), `max_order` (depth: only m×n spurs with m + n ≤ it; 2 = the 1×1 product only). Reciprocal, so it also up-converts. |
-| `amplifier` | gain, OIP3/IIP3, OIP2/IIP2 (two-tone IM, HD2, HD3), output P1dB (Rapp compression from total power), reverse isolation, noise figure (`nf_db`) |
+| `amplifier` | gain, OIP3/IIP3, OIP2/IIP2 (two-tone IM, HD2, HD3), output P1dB (Rapp compression from total power), reverse isolation, noise figure (`nf_db`) and its 1/f corner (`flicker_corner`) |
 | `filter` | Butterworth, Chebyshev I/II, elliptic or Bessel LP/HP/BP/BS. Insertion loss and a finite ultimate rejection (`max_rejection_db`, e.g. ~80 dB for a crystal filter). `vswr: reactive` reflects what it rejects (see Reactive filters) |
 | `line` | Delay and loss: `delay_ns`, or `length_m` with `velocity_factor`; `loss_db` flat, rising as √f from `loss_freq`, or a table; `z0` its own impedance. Uses the coherent solver (see Phase and electrical length) |
 | `iq_mixer` | ports `rf`, `lo`, `if`. A quadrature pair and its 90° combination as one block: an image-reject mixer, or the analogue half of a low-IF or zero-IF receiver. Everything a `mixer` has, plus `sideband`, `gain_imbalance_db`, `phase_imbalance_deg` |
@@ -318,6 +318,11 @@ included, and that fixes each block's own noise. An amplifier without `nf_db` is
 noiseless, and the analysis says so. A mixer without it has NF = conversion loss, as a
 passive mixer does. A mixer's `nf_db` is the datasheet SSB figure.
 
+`flicker_corner` adds 1/f noise: the noise a block adds of its own rises by 1 + corner / f at the
+frequency it leaves on. An amplifier's is at its output frequency, so it matters for a baseband or
+audio amplifier; a mixer's is at its IF, so it matters for direct conversion, where a 100 kHz corner
+takes a 10 dB mixer to 26 dB at a 2 kHz IF. The amplifier needs `nf_db` to have a corner.
+
 ```
 $ python -m hetsim noise examples/vhf_noise_match.yaml --source ant --tone RF --port ifamp.out --band 10.6MHz:10.8MHz
 noise figure   2.89 dB   ant RF -> ifamp.out, LO - RF (100 MHz -> 10.7 MHz)
@@ -351,7 +356,7 @@ The trace works backwards from the output around a tone-solver operating point:
 - **`--sweep`.** Steps the `mode: sweep` tones as a band sweep does, and the stimulus with
   them if it has a band. Give the stimulus and its LO tracking bands.
 
-`noise_figure()` and `noise_sweep()` are the same from Python. Both viewers offer `nf_db` and a
+`noise_figure()` and `noise_sweep()` are the same from Python. Both viewers offer `nf_db`, `flicker_corner` and a
 single-number `vswr` as parameters, and a filter's `vswr: reactive` (see Live viewer).
 
 `noise_floor(circuit, port, fmin, fmax)` is the thermal noise density at a port across a band: every
@@ -511,9 +516,9 @@ print(pll.transient(start="98.7MHz").lock_time())
 | type | what it models |
 |---|---|
 | `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
-| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one, and `compliance_v` with `headroom_v` limits its output voltage. `sensitivity_dbm` is the weakest feedback it counts, for the lock transient |
+| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet, and `flicker_corner` where its 1/f noise takes over. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one, and `compliance_v` with `headroom_v` limits its output voltage. `sensitivity_dbm` is the weakest feedback it counts, for the lock transient |
 | `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one. `pole_ratio` (0.3) spaces a designed filter's extra poles, and `resistor_noise: false` leaves its resistors' thermal noise out |
-| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`, `seed` and `dither`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N |
+| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`, `seed` and `dither`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N, with an optional `flicker_corner` |
 | `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
 | `comb` | Every harmonic up to `max_harmonic`: `power_dbm`, `slope_db` per line, and `pulse_width_ps` for a sin(x)/x envelope. Follow it with a bandpass to pick a line |
 
@@ -586,6 +591,9 @@ both through the loop's lowpass, plus the VCO's own profile through its highpass
   same loop, 3 dB less noise for each doubling.
 - `divider`, each divider's `floor_dbc_hz`, taken to the detector through whatever divides after it
   and multiplied by N like the detector's own floor.
+
+A `flicker_corner` on the detector or a divider raises its floor by 1 + corner / offset: 10 dB a decade
+below the corner, as a chip's 1/f noise does, and flat above it.
 
 `pll.noise` holds each contribution, `pll.integrated_noise()` the rms phase error and jitter. Everything downstream
 uses it as it would a source's profile: the RBW trace, `phase_noise_skirts()`, reciprocal mixing
@@ -933,8 +941,8 @@ you give one. Noise at the image is cancelled the same way, so there's no 3 dB p
   show two wires cancelling: noise on two wires would add. Filters inside the I and Q branches
   can't be modelled, and only one `adc` is drawn for a complex baseband.
 - Set `iip2_dbm` for direct conversion: IM2 lands in the channel, and the budget reports IIP2 at the
-  mixers. DC offset and flicker noise aren't modelled, and a product exactly at DC is dropped, so
-  place the signal a little off the LO.
+  mixers. A `flicker_corner` on the mixer raises its own noise near DC (see Noise figure). DC offset
+  isn't modelled, and a product exactly at DC is dropped, so place the signal a little off the LO.
 
 **`adc`.** The tone solver folds every tone into the first Nyquist zone, so an alias shows as a
 labelled product, and `hetsim responses` finds alias responses. The time-domain solver samples, clips

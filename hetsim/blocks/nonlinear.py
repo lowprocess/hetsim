@@ -17,7 +17,7 @@ import numpy as np
 
 from ..spectrum import Spectrum, vec_comb
 from ..units import parse_db
-from .base import Block, Context, register
+from .base import Block, Context, parse_corner, register
 
 HD3_REL = 20 * math.log10(3)   # 9.54 dB: HD3 below IM3 at equal tone power
 HD2_REL = 20 * math.log10(2)   # 6.02 dB: HD2 below IM2
@@ -93,6 +93,8 @@ class Amplifier(Block):
     reverse_isolation_db : |S12| loss for waves travelling out->in
     harmonics            : generate HD2/HD3 as well as two-tone products
     nf_db                : noise figure. Without it the amplifier adds no noise of its own
+    flicker_corner       : where its 1/f noise meets the white floor nf_db gives: the added noise is
+                           (F - 1)(1 + corner / f), so at a tenth of the corner it is ten times as much
     vswr                 : port mismatch, as for every block (see README)
     """
     ports = ("in", "out")
@@ -100,13 +102,18 @@ class Amplifier(Block):
     default_out = "out"
 
     def __init__(self, gain_db=0.0, oip3_dbm=None, iip3_dbm=None, oip2_dbm=None, iip2_dbm=None,
-                 op1db_dbm=None, reverse_isolation_db=30.0, harmonics=True, nf_db=None, vswr=None):
+                 op1db_dbm=None, reverse_isolation_db=30.0, harmonics=True, nf_db=None, flicker_corner=None, vswr=None):
         super().__init__(gain_db=gain_db, oip3_dbm=oip3_dbm, iip3_dbm=iip3_dbm, oip2_dbm=oip2_dbm,
                          iip2_dbm=iip2_dbm, op1db_dbm=op1db_dbm,
-                         reverse_isolation_db=reverse_isolation_db, harmonics=harmonics, nf_db=nf_db, vswr=vswr)
+                         reverse_isolation_db=reverse_isolation_db, harmonics=harmonics, nf_db=nf_db,
+                         flicker_corner=flicker_corner, vswr=vswr)
         self.nf = parse_db(nf_db) if nf_db is not None else None
         if self.nf is not None and self.nf < 0:
             raise ValueError("nf_db can't be negative")
+        self.flicker = parse_corner(flicker_corner)
+        if self.flicker and self.nf is None:
+            raise ValueError("flicker_corner needs nf_db: it raises the noise the amplifier adds, and without nf_db "
+                             "it adds none")
         self.gain = parse_db(gain_db)
         self.oip3 = parse_db(oip3_dbm) if oip3_dbm is not None else (
             parse_db(iip3_dbm) + self.gain if iip3_dbm is not None else None)

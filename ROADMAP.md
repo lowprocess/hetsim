@@ -39,7 +39,7 @@ In priority order:
 
 - **Noise figure adds in power.** Correlated noise across reflections is approximate, and a line's ripple doesn't appear in the NF.
 - **LO noise isn't in the noise figure.** LO wideband noise isn't converted by the mixer there, and phase noise has its own analysis.
-- **Sources of noise.** It is T0 thermal plus `nf_db`, flat with frequency, and the source is always at T0. There is no flicker noise.
+- **Sources of noise.** It is T0 thermal plus `nf_db`, with an optional 1/f corner, and the source is always at T0. Shot noise, and a source at another temperature, aren't modelled.
 - **The noise floor is thermal only.** It adds in power like the noise figure, and phase noise is drawn separately, as skirts. The time-domain solver's own record has no noise in it.
 
 ### Receiver blocks
@@ -59,7 +59,7 @@ In priority order:
 - **Fractional noise is averaged per cycle.** The modulator's pattern is taken as one charge per comparison cycle, so only what lies below half the comparison frequency is modelled.
 - **Detector and pump.** The pump's current falls linearly over its headroom, where a real one's curve is rounded, and mismatch against voltage is the table given. A dead zone is a hard one. The pump's pulses are narrow, with equal harmonics. In the lock transient the pump sees its own node only for a passive network it knows (a designed filter, or one given by components); otherwise it sees the tuning voltage.
 - **A dead zone's effect on noise is a gain.** The loop is analysed with the detector's mean gain across the dead zone. The limit cycle a real loop falls into there shows in `PLL.transient()`, not in the spectrum.
-- **Noise sources.** The detector's and the dividers' floors are flat, with no flicker corner, and a divider's floor counts only inside a loop. The loop filter's resistor noise is that of the network on its own: an active filter's amplifier adds none, and anything between the filter and the VCO is taken as gain one. A filter with no passive network (`pole_ratio: 1`, or one designed for a mixer detector) has no resistors to count.
+- **Noise sources.** The detector's and the dividers' floors are white plus an optional 1/f corner, and a divider's floor counts only inside a loop. The loop filter's resistor noise is that of the network on its own: an active filter's amplifier adds none, and anything between the filter and the VCO is taken as gain one. A filter with no passive network (`pole_ratio: 1`, or one designed for a mixer detector) has no resistors to count.
 - **Loop topology.** The feedback and reference paths may hold dividers, multipliers, filters, amplifiers, pads, splitters and mixers. Only a mixer's `if` port is followed as an output, and the detector's polarity isn't checked: a loop on the reversed side is assumed to have its inputs swapped.
 - **Component values are for a charge pump.** A designed filter lists its passive network when a charge pump drives it. Behind a mixer detector it gives the zero and poles only. The values are exact, not rounded to a preferred series, and take no account of the VCO's input capacitance.
 - **Divider, multiplier and comb take one carrier.** The strongest input tone is the carrier, and other tones within half its frequency are its phase modulation. The power solver adds a pair of sidebands as phase modulation, which overstates an amplitude-modulated pair.

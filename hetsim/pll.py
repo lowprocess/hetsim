@@ -39,7 +39,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from .blocks.base import TwoPort
+from .blocks.base import TwoPort, flicker_factor
 from .units import fmt_freq, fmt_si
 
 BW_LIMIT = 0.1          # loop bandwidth over comparison frequency above which the averaged model is doubtful
@@ -221,28 +221,28 @@ def _stage_forms(circuit, port, vco: str, _seen=frozenset()) -> list[tuple[dict,
     return out
 
 
-def _divider_noise(circuit, port, gain: float = 1.0, _seen=frozenset()) -> float:
+def _divider_noise(circuit, port, gain: float = 1.0, _seen=frozenset()) -> list:
     """The phase noise the dividers behind an input port add of their own (their floor_dbc_hz), as it arrives
-    at the port: rad^2/Hz against the carrier there, summed. Each is scaled by what follows it, as any phase
-    is: a later divide-by-n lowers it by n, a multiplier raises it."""
+    at the port: [(rad^2/Hz against the carrier there, flicker corner or None)], one for each. Each is
+    scaled by what follows it, as any phase is: a later divide-by-n lowers it by n, a multiplier raises it."""
     drv = circuit.wires.get(port)
     if drv is None or drv in _seen:
-        return 0.0
+        return []
     seen = _seen | {drv}
     name, _ = drv
     b = circuit.blocks[name]
     if b.kind in ("source", "vco"):
-        return 0.0
+        return []
     if b.kind == "splitter":
         return _divider_noise(circuit, (name, "sum"), gain, seen)
     if "lo" in b.ports and "rf" in b.ports:                  # a mixer passes the phase of both inputs as it is
         return _divider_noise(circuit, (name, "lo"), gain, seen) + _divider_noise(circuit, (name, "rf"), gain, seen)
     if "in" not in b.ports:
-        return 0.0
-    own = 0.0
+        return []
+    own = []
     if b.kind == "divider":
         if b.floor is not None:
-            own = 10 ** (b.floor / 10) * gain * gain
+            own = [(10 ** (b.floor / 10) * gain * gain, b.pn_corner)]
         gain = gain / float(b.n)
     elif b.kind == "multiplier":
         gain = gain * float(b.n)
@@ -878,7 +878,8 @@ def _extended(profile):
     return at
 
 
-def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None, lf=None, dividers: float = 0.0) -> tuple | None:
+def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None, lf=None, dividers=(),
+                pd_corner=None) -> tuple | None:
     """The VCO's phase noise in the loop. Fills pll.offsets and pll.noise; returns the profile for its tone,
     over the offsets the profiles span between them.
 
@@ -886,7 +887,8 @@ def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None, lf=None, 
     frequency's share in the VCO's), through the loop's lowpass. modulator: (Hz, A^2/Hz), the
     fractional-N divider's noise as current on the tuning line (hetsim.fracn). lf: the loop filter, for its
     resistors' noise on the tuning line. dividers: the dividers' own phase noise as it reaches the detector,
-    rad^2/Hz against the carrier (see _divider_noise)."""
+    [(rad^2/Hz against the carrier, flicker corner)] (see _divider_noise). pd_corner: the detector's
+    flicker corner, below which its floor rises 10 dB a decade."""
     ends = [(p[0][0], p[-1][0]) for p in [x[1] for x in sources] + [vco_free] if p]
     if modulator is not None:
         ends.append((max(float(modulator[0][0]), 10.0), float(modulator[0][-1])))
@@ -909,7 +911,8 @@ def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None, lf=None, 
             y = _extended(profile)(offs) + up + cl
             parts[label] = 10 * np.log10(10 ** (parts[label] / 10) + 10 ** (y / 10)) if label in parts else y
     if pd_floor is not None:
-        parts["detector"] = pd_floor + 10 * math.log10(pll.f_pd) + 20 * math.log10(pll.n) + cl
+        parts["detector"] = (pd_floor + 10 * math.log10(pll.f_pd) + 20 * math.log10(pll.n)
+                             + 10 * np.log10(flicker_factor(pd_corner, offs)) + cl)
     if modulator is not None:
         from .fracn import smooth_psd
         # current on the tuning line -> phase at the VCO: i / Kd * N through the loop's lowpass; half is one sideband
@@ -917,7 +920,8 @@ def _loop_noise(pll: PLL, sources, pd_floor, vco_free, modulator=None, lf=None, 
         with np.errstate(divide="ignore"):
             parts["modulator"] = 10 * np.log10(psd) + cl
     if dividers:                                             # at the detector's input, like the reference: times N
-        parts["divider"] = 10 * math.log10(dividers) + 20 * math.log10(pll.n) + cl
+        own = sum(a * flicker_factor(fc, offs) for a, fc in dividers)
+        parts["divider"] = 10 * np.log10(own) + 20 * math.log10(pll.n) + cl
     if vco_free:
         parts["vco"] = _extended(vco_free)(offs) + er
     sv = lf.noise_voltage(offs) if lf is not None and parts else None
@@ -1204,7 +1208,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     sources = [("reference", tones[o].phase_noise, 20 * math.log10(abs(float(c)) * pll.n)) for o, c in ref_form.items()]
     sources += [(o, tones[o].phase_noise, 20 * math.log10(abs(float(c)) * pll.n)) for o, c in fb_form.items() if o != name]
 
-    div_noise = sum(_divider_noise(circuit, (pd_name, port)) for port in ("ref", "fb"))
+    div_noise = [x for port in ("ref", "fb") for x in _divider_noise(circuit, (pd_name, port))]
 
     # a fractional-N divider's pattern and the charge pump as it is (hetsim.fracn)
     drive = None
@@ -1245,7 +1249,7 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
             close_loop()
             if not (pd.dead_zone or m_op) or pll.bandwidth is None:
                 break
-            _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, lf=lf, dividers=div_noise)   # the loop's own noise smooths the pump's bend
+            _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, lf=lf, dividers=div_noise, pd_corner=pd.pn_corner)   # the loop's own noise smooths the pump's bend
             jitter = _detector_jitter(pll)
         pll.pump = (m_op, pd.dead_zone, (icp_op * m_op) * pd.on_time * f_pd - pd.leak)
     pll.filter_text = _filter_text(lf)
@@ -1324,7 +1328,8 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     # a short pattern's lines belong on the time-domain grid; a long one's would make it too fine to use
     pd.grid_lines = [float(part) * f_pd for part, _ in pd.drive] if drive and drive.cycles <= 64 else []
     modulator = (drive.noise_f, drive.noise_psd) if drive and drive.noise_f is not None else None
-    profile = _loop_noise(pll, sources, pd.pn_floor, vco.pn_free, modulator, lf, div_noise) if pll.locked else None
+    profile = (_loop_noise(pll, sources, pd.pn_floor, vco.pn_free, modulator, lf, div_noise, pd.pn_corner)
+               if pll.locked else None)
     vco.tone.phase_noise = profile if pll.locked else vco.pn_free
     return pll
 

@@ -23,7 +23,7 @@ from scipy.special import jv
 
 from ..spectrum import Spectrum, vec_comb, vec_of, vec_scale
 from ..units import parse_db, parse_freq, parse_si
-from .base import Block, TwoPort, register
+from .base import Block, TwoPort, parse_corner, register
 from .sources import ToneSpec, parse_phase_noise, tone_phase
 
 Z0 = 50.0            # ohms: tuning-line waves are volts across this
@@ -195,6 +195,8 @@ class PhaseDetector(Block):
         noise_floor_dbc_hz   the detector's phase-noise floor normalised to 1 Hz (a synthesiser chip's
                              'figure of merit', around -220). In the loop bandwidth the output has this
                              + 10 log(comparison frequency) + 20 log(N)
+        flicker_corner       where the detector's 1/f noise meets that floor: below it the floor rises by
+                             1 + corner / offset, 10 dB per decade (a chip's '1/f noise' figure)
         mismatch_pct         (pfd) how far the up pump's current is above the down pump's. It bends the
                              detector's characteristic at zero, which folds a fractional-N divider's
                              noise into spurs, and with on_time_ns makes a reference spur
@@ -225,11 +227,11 @@ class PhaseDetector(Block):
 
     def __init__(self, mode="pfd", icp_ma=1.0, kd=0.5, leakage_na=None, noise_floor_dbc_hz=None, mismatch_pct=None,
                  on_time_ns=None, dead_zone_ps=None, compliance_v=None, headroom_v=None, sensitivity_dbm=None,
-                 vswr=None):
+                 flicker_corner=None, vswr=None):
         super().__init__(mode=mode, icp_ma=icp_ma, kd=kd, leakage_na=leakage_na,
                          noise_floor_dbc_hz=noise_floor_dbc_hz, mismatch_pct=mismatch_pct, on_time_ns=on_time_ns,
                          dead_zone_ps=dead_zone_ps, compliance_v=compliance_v, headroom_v=headroom_v,
-                         sensitivity_dbm=sensitivity_dbm, vswr=vswr)
+                         sensitivity_dbm=sensitivity_dbm, flicker_corner=flicker_corner, vswr=vswr)
         if mode not in PD_MODES:
             raise ValueError(f"phase detector mode must be one of {PD_MODES}, not {mode!r}")
         self.mode = mode
@@ -239,6 +241,7 @@ class PhaseDetector(Block):
             raise ValueError("icp_ma and kd must be positive")
         self.leak = float(leakage_na) * 1e-9 if leakage_na is not None else 0.0
         self.pn_floor = parse_db(noise_floor_dbc_hz) if noise_floor_dbc_hz is not None else None
+        self.pn_corner = parse_corner(flicker_corner)
         self.mismatch_table = None
         if isinstance(mismatch_pct, (list, tuple)):
             pts = sorted((float(parse_si(v)), float(m) / 100) for v, m in mismatch_pct)
@@ -772,6 +775,8 @@ class Divider(_PhaseScaler):
         floor_dbc_hz   the divider's own phase noise at its output, flat, dBc/Hz (-150 to -165 is usual).
                        Counted where the divider is in a loop's reference or feedback path, as the
                        loop's 'divider' noise; unset, the divider adds none
+        flicker_corner where the divider's 1/f noise meets that floor: below it the floor rises by
+                       1 + corner / offset
 
     The output is labelled as a fraction of the input: VCO through a divide-by-8 is 'VCO/8'. Other
     tones near the clock are its phase-modulation sidebands and are divided with it: they stay at the
@@ -779,10 +784,12 @@ class Divider(_PhaseScaler):
     """
 
     def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, sd_order=None, modulus=None, seed=None,
-                 dither=False, floor_dbc_hz=None, vswr=None):
+                 dither=False, floor_dbc_hz=None, flicker_corner=None, vswr=None):
         super().__init__(n=n, power_dbm=power_dbm, duty=duty, max_harmonic=max_harmonic, sd_order=sd_order,
-                         modulus=modulus, seed=seed, dither=dither, floor_dbc_hz=floor_dbc_hz, vswr=vswr)
+                         modulus=modulus, seed=seed, dither=dither, floor_dbc_hz=floor_dbc_hz,
+                         flicker_corner=flicker_corner, vswr=vswr)
         self.floor = parse_db(floor_dbc_hz) if floor_dbc_hz is not None else None
+        self.pn_corner = parse_corner(flicker_corner)
         try:
             self.n = Fraction(str(n)).limit_denominator(1 << 20)
         except (ValueError, ZeroDivisionError):

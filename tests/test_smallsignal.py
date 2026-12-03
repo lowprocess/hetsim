@@ -9,7 +9,7 @@ import pytest
 from hetsim import (Amplifier, Attenuator, Circuit, Filter, IdealFilter, Load, Mixer, Source, Splitter, from_dict,
                     match_sweep, mismatch_report, noise_figure, noise_sweep, port_match, to_dict)
 from hetsim.cli import main
-from hetsim.smallsignal import KT0_DBM_HZ
+from hetsim.smallsignal import KT0_DBM_HZ, noise_floor
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "vhf_noise_match.yaml"
 
@@ -503,3 +503,63 @@ def test_viewer_sends_the_noise_floor():
     assert "noise" not in m.simulate({"probe": "ifamp.out", "solver": "tone", "params": {}})
     whole = m.simulate({"probe": "ifamp.out", "solver": "tone", "params": {}, "noise": True})   # 0 to past the tones
     assert whole["noise"]["f"][-1] > max(t["f"] for t in whole["tone"])
+
+
+# ---------------------------------------------------------------- flicker noise
+def flicker_amp(corner=None, nf=3.0, gain=20.0):
+    c = Circuit()
+    c.add("s", Source(freq="1MHz", power=-100, name="A"))
+    c.add("a", Amplifier(gain_db=gain, nf_db=nf, flicker_corner=corner))
+    c.add("l", Load())
+    c.chain("s", "a", "l")
+    return c
+
+
+def test_flicker_raises_an_amplifiers_added_noise_as_1_over_f():
+    g, big_f = 100.0, 10 ** 0.3
+    fl = noise_floor(flicker_amp("10kHz"), "a.out", 100, 1e6, points=9, log=True)
+    want = g + g * (big_f - 1) * (1 + 10e3 / fl.freqs)       # the source's kT0 plus what the amplifier adds
+    assert fl.kt0 == pytest.approx(want, rel=1e-6)
+    flat = noise_floor(flicker_amp(), "a.out", 100, 1e6, points=9, log=True)
+    assert flat.kt0 == pytest.approx(g * big_f, rel=1e-6)
+    # the noise figure is taken where the tone is: at 1 MHz a 10 kHz corner adds 1 % of the excess
+    nf = noise_figure(flicker_amp("10kHz"), "s", "a.out").nf_db
+    assert 10 ** (nf / 10) == pytest.approx(1 + (big_f - 1) * 1.01, rel=1e-6)
+
+
+def test_flicker_dominates_a_direct_conversion_if():
+    """A mixer's own noise rises at its IF; the figure is linear in the corner."""
+    def nf(corner):
+        c = Circuit()
+        c.add("rf", Source(freq="100MHz", power=-100, name="RF"))
+        c.add("lo", Source(freq="100.002MHz", power=7, name="LO"))
+        c.add("m", Mixer(conversion_loss_db=6, nf_db=10, flicker_corner=corner))
+        c.add("l", Load())
+        c.connect("rf", "m.rf")
+        c.connect("lo", "m.lo")
+        c.connect("m.if", "l")
+        r = noise_figure(c, "rf", "m.if")
+        assert r.f_out == pytest.approx(2e3)
+        return 10 ** (r.nf_db / 10)
+    f0, f1, f2 = nf(None), nf("100kHz"), nf("200kHz")
+    assert f1 - f0 == pytest.approx(f2 - f1, rel=1e-6)
+    assert 10 * math.log10(f0) == pytest.approx(10, abs=1e-6)
+    assert 10 * math.log10(f1) == pytest.approx(26.13, abs=0.01)   # the mixer's own noise 51 times over at 2 kHz
+
+
+def test_flicker_corner_checks_and_round_trip():
+    with pytest.raises(ValueError, match="needs nf_db"):
+        Amplifier(gain_db=10, flicker_corner="1kHz")
+    with pytest.raises(ValueError, match="positive frequency"):
+        Amplifier(gain_db=10, nf_db=2, flicker_corner=0)
+    c = flicker_amp("25kHz")
+    back = from_dict(to_dict(c))[0]
+    assert back.blocks["a"].flicker == 25e3
+
+
+def test_viewer_offers_the_flicker_corner():
+    from hetsim.viewer.model import describe
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(to_dict(flicker_amp()))}
+    p = g["a"]["flicker_corner"]
+    assert p["kind"] == "freq" and p["optional"] and not p["enabled"] and p["value"] == 10e3
+    assert p["min"] <= 10 and p["max"] >= 10e6

@@ -18,6 +18,9 @@ nothing else. Each extra parameter adds one non-ideal effect:
                          is more than lo_drive_tolerance_db away
     nf_db                single-sideband noise figure as on a datasheet (both sidebands open to
                          a load at T0). Default: the conversion loss, as for a passive mixer
+    flicker_corner       where the mixer's own 1/f noise meets its white noise: what it adds is raised
+                         by 1 + corner / f at each port's frequency, which matters at an IF near DC
+                         (a direct-conversion receiver)
     vswr                 port mismatch, as for every block; ports rf, lo, if
 
 The mixer is treated as reciprocal: a tone arriving at the IF port is
@@ -44,7 +47,7 @@ import numpy as np
 
 from ..spectrum import Spectrum, vec_comb
 from ..units import parse_db
-from .base import Block, register
+from .base import Block, parse_corner, register
 from .nonlinear import nonlinear_products
 from .spurtable import PRESETS as SPUR_PRESETS, SpurTable, get_spur_table
 
@@ -58,7 +61,7 @@ class Mixer(Block):
     def __init__(self, conversion_loss_db=0.0, lo_rf_isolation_db=None, lo_if_isolation_db=None,
                  rf_if_isolation_db=None, rf_lo_isolation_db=None, iip3_dbm=None, iip2_dbm=None,
                  spur_table=None, lo_drive_dbm=None, lo_drive_tolerance_db=3.0, lo_waveform="sine",
-                 max_order=None, nf_db=None, vswr=None):
+                 max_order=None, nf_db=None, vswr=None, flicker_corner=None):
         raw_table = spur_table.name if isinstance(spur_table, SpurTable) else spur_table
         super().__init__(conversion_loss_db=conversion_loss_db, lo_rf_isolation_db=lo_rf_isolation_db,
                          lo_if_isolation_db=lo_if_isolation_db, rf_if_isolation_db=rf_if_isolation_db,
@@ -66,10 +69,11 @@ class Mixer(Block):
                          spur_table=raw_table, lo_drive_dbm=lo_drive_dbm,
                          lo_drive_tolerance_db=lo_drive_tolerance_db,
                          lo_waveform=None if lo_waveform == "sine" else lo_waveform, max_order=max_order,
-                         nf_db=nf_db, vswr=vswr)
+                         nf_db=nf_db, vswr=vswr, flicker_corner=flicker_corner)
         self.nf = parse_db(nf_db) if nf_db is not None else None
         if self.nf is not None and self.nf < 0:
             raise ValueError("nf_db can't be negative")
+        self.flicker = parse_corner(flicker_corner)
         d = lambda x: parse_db(x) if x is not None else None  # noqa: E731
         self.cl = parse_db(conversion_loss_db)
         self.lo_rf = d(lo_rf_isolation_db)
@@ -313,10 +317,10 @@ class IQMixer(Mixer):
     def __init__(self, conversion_loss_db=0.0, sideband="upper", gain_imbalance_db=0.0, phase_imbalance_deg=0.0,
                  lo_rf_isolation_db=None, lo_if_isolation_db=None, rf_if_isolation_db=None, rf_lo_isolation_db=None,
                  iip3_dbm=None, iip2_dbm=None, spur_table=None, lo_drive_dbm=None, lo_drive_tolerance_db=3.0,
-                 lo_waveform="sine", max_order=None, nf_db=None, vswr=None):
+                 lo_waveform="sine", max_order=None, nf_db=None, vswr=None, flicker_corner=None):
         super().__init__(conversion_loss_db, lo_rf_isolation_db, lo_if_isolation_db, rf_if_isolation_db,
                          rf_lo_isolation_db, iip3_dbm, iip2_dbm, spur_table, lo_drive_dbm, lo_drive_tolerance_db,
-                         lo_waveform, max_order, nf_db, vswr)
+                         lo_waveform, max_order, nf_db, vswr, flicker_corner)
         if sideband not in ("upper", "lower"):
             raise ValueError("sideband must be 'upper' or 'lower'")
         self.sideband = sideband

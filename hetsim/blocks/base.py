@@ -74,6 +74,26 @@ def parse_vswr(x, ports) -> dict:
     return {p: one(x) for p in ports}
 
 
+FLICKER_MIN_HZ = 1e-3   # below this a 1/f rise is taken as flat: it would be infinite at DC
+
+
+def flicker_factor(corner, f):
+    """How far 1/f noise lifts a white floor at f: 1 + corner / f (corner None or 0: none). Works on arrays."""
+    if not corner:
+        return 1.0 if np.isscalar(f) else np.ones_like(np.asarray(f, float))
+    return 1.0 + corner / np.maximum(np.abs(f), FLICKER_MIN_HZ)
+
+
+def parse_corner(x, what: str = "flicker_corner"):
+    """A flicker corner frequency in Hz, or None."""
+    if x is None:
+        return None
+    v = parse_freq(x)
+    if not v > 0:
+        raise ValueError(f"{what} must be a positive frequency")
+    return v
+
+
 class Block:
     kind = "block"
     needs_coherent = False            # phase is the point of this block: its circuits use the coherent solver
@@ -125,9 +145,12 @@ class Block:
         return 1.0 - float(self.reflection(port, f))
 
     def noise_emission(self, port: str, f: float, op) -> float:
-        """The block's own noise leaving `port` (in kT0): the target less what it passes through."""
+        """The block's own noise leaving `port` (in kT0): the target less what it passes through, raised by
+        1 + corner / f where the block has a flicker (1/f) corner."""
         passed = sum(g for _, _, g in self.transfers(port, f, op))
-        return max(0.0, self.noise_target(port, f, op) - passed)
+        own = max(0.0, self.noise_target(port, f, op) - passed)
+        fc = getattr(self, "flicker", None)
+        return own * flicker_factor(fc, f) if fc else own
 
     def respond(self, incident: dict[str, Spectrum], ctx: Context) -> dict[str, Spectrum]:
         raise NotImplementedError

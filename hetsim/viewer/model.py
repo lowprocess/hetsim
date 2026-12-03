@@ -26,7 +26,8 @@ from ..netlist import from_dict, to_dict
 from ..smallsignal import noise_floor
 from ..units import fmt_freq, parse_db, parse_freq, parse_si
 
-FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco", "loss_freq"}
+FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco", "loss_freq",
+             "flicker_corner"}
 CHOICES = {
     "response": ["lowpass", "highpass", "bandpass", "bandstop"],
     "family": ["butter", "cheby1", "cheby2", "ellip", "bessel"],
@@ -497,6 +498,9 @@ def describe(d: dict) -> list[dict]:
                     elif kind == "line":   # where a coax datasheet gives its attenuation
                         v = 100e6
                 entry.update(kind="freq", value=v, scale="log", min=v / 10, max=v * 10, snap=False)
+                if pname == "flicker_corner":   # a 1/f corner: anywhere from audio to a few MHz
+                    v = parse_freq(raw) if raw is not None else 10e3
+                    entry.update(value=v, min=min(v, 10.0), max=max(v, 10e6))
                 if kind == "filter":
                     # show the description the filter actually uses; hide the rest
                     edges = spec.get("f1") is not None and spec.get("f2") is not None
