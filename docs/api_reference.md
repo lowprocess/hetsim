@@ -13,7 +13,7 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `simulate_td(settings, td)` | Time-domain solver; returns a `TDResult` |
 | `simulate_sweep(settings, points, workers)` | Steps the `mode: sweep` tones; returns a `BandSweep` |
 | `resolve()`, `pll(vco)` | Solve the phase-locked loops without solving the circuit; `pll` returns one `PLL` |
-| `Settings` | Solver options: `floor_dbm`, `max_tones`, `im_max_tones`, `tol_db`, `max_iter`, `td`, `coherent` |
+| `Settings` | Solver options: `floor_dbm`, `max_tones`, `im_max_tones`, `tol_db`, `max_iter`, `td`, `coherent` (False: the power solver, an estimate) |
 
 ## Blocks
 
@@ -27,7 +27,7 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `SParamFilter` | `sparam` | A Touchstone `.s2p` file |
 | `IQMixer` | `iq_mixer` | Quadrature pair and combination: sideband, gain and phase imbalance, and all a `Mixer` has |
 | `ADC` | `adc` | Aliasing, clipping, quantisation, noise floor, harmonics |
-| `Line` | `line` | Delay, loss (flat, √f from `loss_freq`, or a table) and `z0`; switches on the coherent solver. `reflection_c(port, f)` is its S11, `matched_loss_db(f)` its loss |
+| `Line` | `line` | Delay, loss (flat, √f from `loss_freq`, or a table) and `z0`. `reflection_c(port, f)` is its S11, `matched_loss_db(f)` its loss |
 | `Attenuator` | `attenuator` | Flat loss |
 | `Splitter` | `splitter` | 2-way splitter or combiner |
 | `Load` | `load` | Termination |
@@ -51,7 +51,7 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `TDResult.spectrum(ref)`, `incident_spectrum(ref)` | `TDSpectrum` from the FFT |
 | `Spectrum.band(fmin, fmax)`, `total_dbm(fmin, fmax)`, `power(label)`, `strongest(n)` | Queries |
 | `Spectrum.combined(fmin, fmax)` | One `Line` per frequency: `power_dbm` (phasor sum when `phased`, else power sum), `power_sum_dbm`, `peak_dbm` (all in phase), `tones`, `label` |
-| `Spectrum.phased` | True for the coherent solver's spectra, whose tone phases are real |
+| `Spectrum.phased` | True for the tone solver's spectra, whose tone phases are real; False from the power solver |
 | `Spectrum.table(..., combine=False)` | A text table; `combine=True` gives one row per frequency |
 | `Result.plls`, `TDResult.plls` | `{VCO name: PLL}` for the loops in the circuit |
 | `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |

@@ -444,14 +444,15 @@ def test_reflection_choice_and_phase_menu(app, tmp_path):
     app.processEvents()
     try:
         w._solver_changed("tone")
-        assert w.phase.currentText() == "auto" and w.status.text().startswith("coherent tone solver")
+        assert [w.phase.itemText(i) for i in range(w.phase.count())] == ["coherent", "power"]
+        assert w.phase.currentText() == "coherent" and w.status.text().startswith("tone solver")
         w.panel.show_block("iff")
         row = w.panel.rows[("iff", "reflection")]
         assert row.edit.currentText() == "reactive" and not w.panel.rows[("iff", "vswr")].isVisible()
         row.edit.setCurrentText("vswr")                            # the number shows, off until ticked
         assert w.panel.rows[("iff", "vswr")].isVisible() and w.sliders_dirty
         w.phase.setCurrentText("power")
-        assert w.status.text().startswith("tone solver")
+        assert w.status.text().startswith("power solver (estimate)")
         w.pull_sliders()                                           # both go into the netlist text
         d = parse_text(w.editor.code.toPlainText())
         assert d["settings"] == {"coherent": False} and "vswr" not in d["blocks"]["iff"]

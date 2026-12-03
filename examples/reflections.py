@@ -5,7 +5,7 @@
 2. examples/vhf_reactive.yaml looking into the IF filter: its return loss comes from its own response,
    high at the reflection zeros in band and near 0 dB out of band.
 
-Then both receivers go through the coherent tone solver and the time-domain solver, which should agree.
+Then both receivers go through the tone solver and the time-domain solver, which should agree.
 
 Run:  python examples/reflections.py   (writes reflections.png next to this file)
 """

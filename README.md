@@ -32,7 +32,7 @@ print(r.incident("ant.out").table())                      # LO radiated from the
 
 | | |
 |---|---|
-| **Solvers** | Tone solver (power), coherent tone solver (phase), and time-domain FFT solver for the exact periodic steady state |
+| **Solvers** | Tone solver (with phase; a power-sum estimate on request), and time-domain FFT solver for the exact periodic steady state |
 | **Blocks** | Sources, mixers, I/Q mixers, amplifiers, filters (analytic, ideal, Touchstone), lines, ADCs, pads, splitters, loads, and detector and X/Y display blocks |
 | **Frequency generation** | VCOs, phase detectors, loop filters of order 1 to 4, dividers, multipliers and comb generators: phase-locked loops with their lock, stability, spurs, phase noise and lock transient |
 | **Reflections** | Per-port `vswr`, measured S11 and S22, lines with real delay, and filters that reflect what they reject |
@@ -48,8 +48,7 @@ print(r.incident("ant.out").table())                      # LO radiated from the
 Every product is an integer combination of symbols, and its frequency follows from
 that. Products landing on the same frequency stay separate and labelled; `--combine`
 (or `Spectrum.combined()`) adds them up per frequency. The same product reached by two
-paths merges by power sum, or with its phase in the coherent solver (see Phase and
-electrical length).
+paths adds with its phase (see Phase and electrical length).
 
 **Waves in both directions.** Each wire carries a forward and a reverse wave, and
 blocks map incident waves to outgoing waves at all their ports. The tone solver iterates
@@ -65,7 +64,7 @@ antenna, and how a second LO's leakage comes back through the first IF. A port's
 | `mixer` | ports `rf`, `lo`, `if`. Ideal multiplier by default (LO ± RF, nothing else). Optional: conversion loss, LO→RF, LO→IF, RF→IF and RF→LO isolation, IIP3, IIP2, m×n spur table, nominal LO drive (warns if off), `max_order` (depth: only m×n spurs with m + n ≤ it; 2 = the 1×1 product only). Reciprocal, so it also up-converts. |
 | `amplifier` | gain, OIP3/IIP3, OIP2/IIP2 (two-tone IM, HD2, HD3), output P1dB (Rapp compression from total power), reverse isolation, noise figure (`nf_db`) and its 1/f corner (`flicker_corner`) |
 | `filter` | Butterworth, Chebyshev I/II, elliptic or Bessel LP/HP/BP/BS. Insertion loss and a finite ultimate rejection (`max_rejection_db`, e.g. ~80 dB for a crystal filter). `vswr: reactive` reflects what it rejects (see Reactive filters) |
-| `line` | Delay and loss: `delay_ns`, or `length_m` with `velocity_factor`; `loss_db` flat, rising as √f from `loss_freq`, or a table; `z0` its own impedance. Uses the coherent solver (see Phase and electrical length) |
+| `line` | Delay and loss: `delay_ns`, or `length_m` with `velocity_factor`; `loss_db` flat, rising as √f from `loss_freq`, or a table; `z0` its own impedance (see Phase and electrical length) |
 | `iq_mixer` | ports `rf`, `lo`, `if`. A quadrature pair and its 90° combination as one block: an image-reject mixer, or the analogue half of a low-IF or zero-IF receiver. Everything a `mixer` has, plus `sideband`, `gain_imbalance_db`, `phase_imbalance_deg` |
 | `adc` | `sample_rate`, `bits`, `full_scale_dbm`, optional `snr_db`, `hd2_dbc`, `hd3_dbc`, `analog_bw`. Aliases carry the sampling frequency's symbol, e.g. `RF - adc_FS` |
 | `sparam` | Touchstone `.s2p` (\|S21\|, \|S12\|; `vswr: file` adds S11 and S22), e.g. a filter out of openEMS, mom25d or Qucs |
@@ -165,10 +164,10 @@ stopband does not reflect by itself: it stays absorptive unless you give it a ta
 
 What a bounce does depends on its phase, so it depends on the solver:
 
-- **Tone solver:** bounces add in power, which gives the average of the ripple.
-- **Coherent tone solver:** bounces add with their phase. It runs when the circuit has a `line` or a
-  filter with `vswr: reactive`, or with `settings: {coherent: true}`. See Phase and electrical length.
-  The viewers' **Phase** menu sets it too.
+- **Tone solver:** bounces add with their phase. See Phase and electrical length.
+- **Power solver:** bounces add in power, which gives the average of the ripple. It runs only when
+  asked, with `settings: {coherent: false}`, `run --phase power` or the viewers' **Phase** menu, as a
+  quick estimate.
 - **Time-domain solver:** always coherent. A plain wire has zero length, so without a `line` it shows
   the top of the ripple. `sparam` with `vswr: file` uses the file's real phase. A mixer's IF port
   reflects with the opposite sign to its RF port, as a lossless converting network must; see below.
@@ -215,8 +214,8 @@ python -m hetsim match examples/vhf_reactive.yaml --port iff.in --range 10.2MHz:
   Bessel filters take the minimum-phase choice. If the real part matters, measure it and use `sparam` with `vswr: file`.
 - **Loss.** `insertion_loss_db` comes off the wave passing through, not the reflection. Return loss stops at
   0.1 dB, since a real stopband always dissipates a little and facing ideal stopbands have no steady state.
-- **Solver.** It uses the coherent solver, as a `line` does. `ideal_filter` doesn't take it: a brick wall
-  has no phase to derive.
+- **Solver.** The power solver adds its reflections in power, as it does every reflection. `ideal_filter` doesn't take
+  it: a brick wall has no phase to derive.
 
 **A mixer between reactive filters.** A wave that the IF filter sends back goes through the mixer again,
 to the image filter, back, and so on. Whether that dies away depends on the mixer being passive, and two things
@@ -243,9 +242,8 @@ multiplier, not a passive mixer. The solvers say so, naming the mixer; give it i
 ## Phase and electrical length
 
 A `line` block is a length of line: `delay_ns`, or `length_m` with `velocity_factor`, plus `loss_db`.
-It makes the circuit use the coherent tone solver, where tones keep their phase and the same product
-by two paths interferes. `settings: {coherent: false}` turns that off, and `coherent: true` turns
-it on without a line.
+In the tone solver, tones keep their phase and the same product by two paths interferes, so a line's
+length matters. The power solver (`settings: {coherent: false}`) passes a line as its loss alone.
 
 ```
 python -m hetsim match examples/vhf_cable.yaml --port coax.in --range 88MHz:108MHz --points 41
@@ -273,21 +271,19 @@ its loss as for every passive block.
 total, so both solvers now solve the linear network directly, one matrix per tone or FFT bin. Facing
 ports at VSWR 1000 settle in 2 rounds and match the closed form exactly. Only nonlinear parts go round
 the outer loop: what sources and mixers create, and what an amplifier adds beyond its linear gain. Plain
-iteration remains for circuits without reflections, so their results don't change.
+iteration remains in the power solver.
 
-**What's coherent:**
+**What phase does:**
 
 - Reflections, parallel paths, IM from different stages (which then matches the budget's in-phase
   cascade), and conversion, including lower sidebands reversing phase. Levels match the time-domain
   solver on these.
 - Different products on one frequency stay separate in the table, each with its own phase.
   `run --combine` adds them per frequency as phasors, which is what the time-domain solver's bin
-  shows. With the coherent solver forced on (`--phase coherent`, or `coherent: true` in the netlist),
-  five products land on 10.7 MHz at the VHF example's IF output:
+  shows. Five products land on 10.7 MHz at the VHF example's IF output:
 
   ```
-  python -m hetsim run examples/vhf_single_conversion.yaml -p ifamp.out --band 10.6MHz:10.8MHz \
-      --phase coherent --combine
+  python -m hetsim run examples/vhf_single_conversion.yaml -p ifamp.out --band 10.6MHz:10.8MHz --combine
   ```
 
   They come to −44.76 dBm together against −44.70 dBm in the time-domain bin. Added in power they'd
@@ -296,11 +292,12 @@ iteration remains for circuits without reflections, so their results don't chang
   and the time-domain table's products column says which way they were added.
 - Unspecified source phases are the same fixed pseudo-random values in both solvers.
 
-The power solver prunes each port at the floor as it goes. The coherent solver applies the floor to
-final levels, so it keeps products that are below the floor mid-chain and then amplified, and it may
-list more tones.
+The tone solver applies the floor to final levels, so it keeps products that are below the floor
+mid-chain and then amplified. The power solver prunes each port at the floor as it goes, so it may list
+fewer tones.
 
-**Costs.** A coherent solve took 1–3× a power solve on the receiver examples. In the time-domain solver,
+**Costs.** A tone solve with phase took 1–3× a power solve on some receiver examples and less on others,
+and band sweeps, budgets and Monte Carlo runs took about as long either way. In the time-domain solver,
 reflections cost about 50–100 ms on the same examples. Phase noise filling the band makes every bin need its
 own network solve: the VHF receiver with LO phase noise and mismatched LNA and mixer ports, on a 1.5M-point
 record, takes 8.4 s against 1.9 s without reflections. Each bin's network is a small sparse matrix with the
@@ -399,7 +396,7 @@ $ python -m hetsim budget a.yaml b.yaml --bw 200kHz --offset 1MHz     # side by 
 - **Gain and NF** come from the noise trace, so filter shapes, image noise, mismatches and
   compression are all in them.
 - **IIP3** uses the standard in-phase cascade, not the power solver's sum, and matches a
-  time-domain two-tone run and the coherent tone solver. With `--offset` the two tones sit at f + offset and f + 2·offset, and
+  time-domain two-tone run and the tone solver. With `--offset` the two tones sit at f + offset and f + 2·offset, and
   each stage is referred with the gain they have up to it, so a roofing filter takes the stages
   behind it out of the sum.
 - **Input P1dB** is the first stage to compress, OP1dB + 1 less the gain to its output. Only an
@@ -937,8 +934,8 @@ you give one. Noise at the image is cancelled the same way, so there's no 3 dB p
 
 - The tone solver uses this closed form per product. The time-domain solver runs real I and Q branches.
   The two agree on wanted and image levels, third-harmonic responses and IM2.
-- It is one block, not separate I and Q ports, because the power solver and the noise analysis can't
-  show two wires cancelling: noise on two wires would add. Filters inside the I and Q branches
+- It is one block, not separate I and Q ports, because the noise analysis adds in power and can't
+  show two wires cancelling: noise on two wires would add (stage 3 in the roadmap). Filters inside the I and Q branches
   can't be modelled, and only one `adc` is drawn for a complex baseband.
 - Set `iip2_dbm` for direct conversion: IM2 lands in the channel, and the budget reports IIP2 at the
   mixers. A `flicker_corner` on the mixer raises its own noise near DC (see Noise figure). DC offset
@@ -1126,9 +1123,8 @@ amplifier's OP1dB, have a checkbox that switches them in or out.
 - **Reflections.** A `filter` has a **reflection** menu: `vswr` (a number, or none) or
   `reactive`. A `sparam` block's offers `vswr` or `file`, its S11 and S22. Per-port
   `vswr` and tables are still edited in the netlist. The header's **Phase** menu
-  picks the tone solver: `auto` (coherent when the circuit has a `line` or a reactive
-  filter), `coherent` or `power`, which is `settings: coherent`. The status line says
-  which ran. Both are written to the netlist with the sliders.
+  picks the tone solver: `coherent` (the default) or `power`, the estimate, which is
+  `settings: coherent`. The status line says when the estimate ran. Both are written to the netlist with the sliders.
 - **Mixer depth.** `max_order` on each mixer (a slider with an on/off box) limits
   the spur-table products it generates. It's also a speed control: on a two-mixer
   analyser chain, max order 4 took an update from 62 ms to 27 ms.
@@ -1263,7 +1259,7 @@ Each netlist's header lists the commands to run on it.
 | `pll_fractional_n.yaml` | A 2.4 GHz fractional-N synthesiser with a MASH 1-1-1 modulator and a mismatched charge pump: fractional spurs, in all three solvers |
 | `comb_multiplier_lo.yaml` | A fixed 2 GHz LO from a 100 MHz reference: comb generator, bandpass and doubler, with the reference's noise 26 dB up |
 | `rx_superhet.yaml`, `rx_direct_conversion.yaml` | Two architectures compared in one budget table: `iq_mixer`, `adc` and anti-alias filters |
-| `vhf_cable.yaml` | A `line` between two mismatches, whose standing wave only the coherent solver shows |
+| `vhf_cable.yaml` | A `line` between two mismatches, whose standing wave the power solver averages out |
 | `vhf_reactive.yaml` | Reactive filters ahead of the LNA and after the mixer |
 | `vhf_reactive_pad.yaml` | Reactive filters on both mixer ports, settled by a pad. Also shows the RF port's match improving at the one frequency that converts into the IF passband |
 | `reflections.py` | The cable's ripple and a reactive filter's return loss, plotted, and both solvers on each |

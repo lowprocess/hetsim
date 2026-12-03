@@ -29,7 +29,7 @@ class Settings:
     tol_db: float = 0.001           # convergence tolerance
     max_iter: int = 200
     td: dict | None = None          # time-domain solver options (see hetsim.td.TDSettings)
-    coherent: bool | None = None    # track phase (hetsim.coherent); default: when the circuit has a line
+    coherent: bool | None = None    # False: the power solver, an estimate that adds in power; else coherent
     tol_deg: float = 0.01           # coherent solver: phase convergence tolerance
 
 
@@ -167,7 +167,7 @@ class Circuit:
             setattr(st, k, v)
         self.symbols()  # validates uniqueness
         plls = self.resolve()
-        if st.coherent or (st.coherent is None and any(b.needs_coherent for b in self.blocks.values())):
+        if st.coherent is not False:
             from .coherent import simulate_coherent
             res = simulate_coherent(self, st)
         else:

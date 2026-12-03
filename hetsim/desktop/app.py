@@ -48,7 +48,7 @@ class MainWindow(QMainWindow):
         self.probe = None
         self.sweep_pts = None
         self.pn_on = True
-        self.coherent = "auto"          # settings.coherent: which tone solver, as the Phase menu names it
+        self.coherent = "coherent"      # settings.coherent: which tone solver, as the Phase menu names it
         self.undo: list[str] = []
         self.sliders_dirty = False
         self.runner = SimRunner(model, self)
@@ -82,10 +82,10 @@ class MainWindow(QMainWindow):
                                             self._solver_changed)
         tb.addWidget(QLabel("  Phase "))
         self.phase = QComboBox()
-        self.phase.addItems(["auto", "coherent", "power"])
-        self.phase.setToolTip("The tone solver: coherent tracks phase through reflections and lines, power adds in "
-                              "power. auto is coherent when the circuit has a line or a filter with vswr: reactive. "
-                              "The netlist's settings: coherent; written back with the sliders")
+        self.phase.addItems(["coherent", "power"])
+        self.phase.setToolTip("The tone solver: coherent tracks phase, so reflections, lines and parallel paths "
+                              "interfere as they do. power adds everything in power, a quicker estimate that averages "
+                              "out ripple. The netlist's settings: coherent; written back with the sliders")
         self.phase.currentTextChanged.connect(self._phase_changed)
         tb.addWidget(self.phase)
         tb.addSeparator()
@@ -479,7 +479,7 @@ class MainWindow(QMainWindow):
                              "noise trace."))
         self.show_msgs(msgs)
         plan = d.get("plan")
-        tone = "coherent tone solver · " if d.get("coherent") else "tone solver · "
+        tone = "tone solver · " if d.get("coherent", True) else "power solver (estimate) · "
         self.status.setText((plan.split(" (products")[0] + " · " if plan else tone) + f"{d['elapsed_ms']} ms")
         self._fill_pick()
         self.sch.refresh(readings=d.get("detectors", {}))

@@ -1,4 +1,4 @@
-"""The coherent tone solver: tones keep their phase, and same-product paths interfere.
+"""The tone solver: tones keep their phase, and same-product paths interfere.
 
 The power solver iterates everything, and reflections between two ports slow it down as they near
 total. Here the linear network (wires, filters, lines, amplifier gain, leakage, reflections) is solved
@@ -12,7 +12,7 @@ its products (Block.generate) and sets its operating point, the network is solve
 those as sources, and this settles in about as many rounds as there are conversions in a row.
 
 Products keep their mixing-vector identity, so the same product by two paths adds as phasors. Different
-products on one frequency stay separate and aren't summed; the time-domain solver adds those too.
+products on one frequency stay separate, each with its phase; Spectrum.combined() adds them per frequency.
 """
 from __future__ import annotations
 

@@ -6,8 +6,8 @@
 |---|---|
 | `hetsim/spectrum.py` | Tones and their mixing vectors; `Spectrum` |
 | `hetsim/blocks/` | The block types, and what each does to incident waves |
-| `hetsim/circuit.py` | The block graph and the tone solver |
-| `hetsim/coherent.py` | The coherent tone solver, with its direct network solve |
+| `hetsim/circuit.py` | The block graph, and the power solver: an estimate that adds in power |
+| `hetsim/coherent.py` | The tone solver, with phase and a direct network solve |
 | `hetsim/td/` | The time-domain solver and its block models |
 | `hetsim/pll.py` | Phase-locked loops: finding them, where they lock, stability, noise, the lock transient |
 | `hetsim/fracn.py` | Fractional-N modulators and the charge pump as it is: the lines and noise they put on the tuning line |
@@ -37,11 +37,12 @@ every block, so `respond` doesn't deal with it. A block can compute that reflect
 is an exact square for every family but Bessel, so it takes a square root rather than finding roots, which
 would scatter the double roots on the axis.
 
-## Coherent tone solver
+## Tone solver
 
-The same tones, with a phase each, so the same product by two paths interferes. It runs when a block
-sets `needs_coherent`, as `line` does, or under `Settings.coherent`. Reflections would make plain
-iteration crawl, so the linear network is solved directly, one matrix per tone:
+The same tones, with a phase each, so the same product by two paths interferes. It is the tone solver;
+`Settings.coherent = False` runs the power solver in `Circuit._simulate_power` instead, an estimate that
+adds in power. Reflections would make plain iteration crawl, so the linear network is solved directly,
+one matrix per tone:
 
     b = A(f) b + s(f)
 
@@ -103,12 +104,12 @@ loops are exact and the result gives the gain from every point in the circuit to
 1. Subclass `Block` or `TwoPort` in `hetsim/blocks/` and decorate it with `@register("kind")`.
 2. Name the constructor's parameters and pass them to `super().__init__`, so that netlists round-trip
    and the viewers can find them. Include `vswr=None`.
-3. Implement `respond` (a `TwoPort` only needs `s21_db`).
-4. Add a model with `@td_model` in `td/models.py` for time-domain support.
-5. Implement `transfers` for noise and match to see through it, and `noise_target` if it's active.
-6. For the coherent solver, implement `linear_c` for its same-frequency paths and `generate` for
-   what it creates. Set `td_linear` if `linear_c` is all it does. `conversions_c` lets phased match see
-   through a frequency change.
+3. For the tone solver, implement `linear_c` for its same-frequency paths and `generate` for what it
+   creates. Set `td_linear` if `linear_c` is all it does. `conversions_c` lets phased match see through a
+   frequency change. Warnings belong in `generate`, which the tone solver calls every round.
+4. Implement `respond` for the power solver (a `TwoPort` only needs `s21_db`).
+5. Add a model with `@td_model` in `td/models.py` for time-domain support.
+6. Implement `transfers` for noise and match to see through it, and `noise_target` if it's active.
 7. For the viewers, give it starting parameters in `ADD_DEFAULTS` and a family in `FAMILIES`
    (`viewer/model.py`): the family sets its colour on the schematic and its place in the palette. A
    symbol goes in `symbol()` in both `viewer/static/index.html` and `desktop/schematic.py`; without

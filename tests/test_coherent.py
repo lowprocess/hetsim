@@ -30,15 +30,19 @@ def td_peak(c, port, f, res="1MHz", fmax="600MHz", incident=False):
 
 
 # ---------------------------------------------------------------- the switch
-def test_power_solver_stays_the_default_and_ignores_phase():
+def test_coherent_is_the_default_and_power_on_request():
     c = Circuit()
     c.add("s", Source(freq="10MHz", power=0, name="A", vswr=3))
     c.add("l", Load(vswr=3))
     c.chain("s", "l")
-    assert c.simulate()["s.out"].power("A") == pytest.approx(-10 * math.log10(1 - gamma(3) ** 4), abs=0.01)
+    # zero length between them: the bounces come back in phase, as amplitudes
+    assert c.simulate()["s.out"].power("A") == pytest.approx(-20 * math.log10(1 - gamma(3) ** 2), abs=0.01)
+    assert c.simulate()["s.out"].phased
+    power = c.simulate(Settings(coherent=False))["s.out"]
+    assert power.power("A") == pytest.approx(-10 * math.log10(1 - gamma(3) ** 4), abs=0.01) and not power.phased
 
 
-def test_a_line_switches_it_on_and_false_overrides():
+def test_a_line_is_coherent_and_false_overrides():
     c = Circuit()
     c.add("s", Source(freq="10MHz", power=0, name="A", vswr=3))
     c.add("t", Line(delay_ns=25))        # a quarter wave each way: the bounce comes back in antiphase
@@ -574,7 +578,7 @@ def test_reactive_round_trips_through_a_netlist():
     d = to_dict(c)
     assert d["blocks"]["flt"]["vswr"] == "reactive"
     c2, _ = from_dict(d)
-    assert c2.blocks["flt"].reactive and c2.blocks["flt"].needs_coherent
+    assert c2.blocks["flt"].reactive
 
 
 def test_reactive_vswr_on_other_blocks_is_an_error():
@@ -751,7 +755,7 @@ def test_viewer_sets_reflections_and_the_tone_solver(tmp_path):
     m = ViewerModel.from_file(path)
     info = m.info()
     g = {x["block"]: {p["path"]: p for p in x["params"]} for x in info["groups"]}
-    assert info["coherent"] == "auto"
+    assert info["coherent"] == "coherent"
     assert g["iff"]["reflection"]["choices"] == ["vswr", "reactive"] and g["iff"]["reflection"]["value"] == "reactive"
     assert not g["iff"]["vswr"]["enabled"] and g["iff"]["vswr"]["when"] == {"reflection": ["vswr"]}
     assert "reflection" not in g["mix"] and "reflection" not in g["pad"]        # a number, or per port, only
@@ -759,20 +763,23 @@ def test_viewer_sets_reflections_and_the_tone_solver(tmp_path):
     peak = lambda r: max(t["p"] for t in r["tone"])                             # noqa: E731
     reactive = m.simulate(req)
     assert reactive["coherent"] and peak(reactive) == pytest.approx(-56.67, abs=0.01)
-    # each filter's reflection back to a number (the viewers send a hidden number as None): auto is then the power solver
+    # each filter's reflection back to a number (the viewers send a hidden number as None): still coherent
     plain = {b: {"reflection": "vswr", "vswr": None} for b in ("pre", "img", "iff")}
     r = m.simulate({**req, "params": plain})
-    assert not r["coherent"] and peak(r) != pytest.approx(peak(reactive), abs=0.01)
-    assert m.simulate({**req, "params": {**plain, "@settings": {"coherent": "coherent"}}})["coherent"]
-    assert not m.simulate({**req, "params": {"@settings": {"coherent": "power"}}})["coherent"]
+    assert r["coherent"] and peak(r) != pytest.approx(peak(reactive), abs=0.01)
+    power = m.simulate({**req, "params": {"@settings": {"coherent": "power"}}})
+    assert not power["coherent"] and peak(power) != pytest.approx(peak(reactive), abs=0.01)
     # and back to reactive from a number
     d = m.netlist({"iff": {"reflection": "reactive", "vswr": None}, "pre": {"reflection": "vswr", "vswr": 1.3},
                    "@settings": {"coherent": "coherent"}})
     assert d["blocks"]["iff"]["vswr"] == "reactive" and d["blocks"]["pre"]["vswr"] == 1.3
-    assert d["settings"] == {"coherent": True}
-    assert "settings" not in m.netlist({"@settings": {"coherent": "auto"}})
-    text = dump_text(d, "yaml")                                                 # the sliders written to the netlist
-    assert parse_text(text)["settings"] == {"coherent": True} and "vswr: reactive" in text
+    assert "coherent" not in (d.get("settings") or {})                          # the default: nothing to write
+    assert m.netlist({"@settings": {"coherent": "power"}})["settings"] == {"coherent": False}
+    with pytest.raises(ValueError, match="isn't one of coherent, power"):
+        m.netlist({"@settings": {"coherent": "auto"}})
+    text = dump_text(m.netlist({"iff": {"reflection": "reactive", "vswr": None}, "@settings": {"coherent": "power"}}),
+                     "yaml")                                                    # the sliders written to the netlist
+    assert parse_text(text)["settings"] == {"coherent": False} and "vswr: reactive" in text
     with pytest.raises(KeyError, match="edit settings in the netlist"):
         m.netlist({"@settings": {"tol_deg": 0.1}})
     # a Touchstone block: its file's S11 and S22, or a number
@@ -785,8 +792,8 @@ def test_viewer_sets_reflections_and_the_tone_solver(tmp_path):
     assert p["reflection"]["choices"] == ["vswr", "file"] and p["reflection"]["value"] == "file"
     m = ViewerModel(d)
     req = {"probe": "d.out", "solver": "tone", "params": {}}
-    assert not m.simulate(req)["coherent"]                                     # its S11 has a phase to use, though:
-    assert m.simulate({**req, "params": {"@settings": {"coherent": "coherent"}}})["coherent"]
+    assert m.simulate(req)["coherent"]                                         # its S11's phase is used
+    assert not m.simulate({**req, "params": {"@settings": {"coherent": "power"}}})["coherent"]
     assert m.netlist({"d": {"reflection": "vswr", "vswr": 2}})["blocks"]["d"]["vswr"] == 2
 
 def test_pattern_lu_solves_every_bin_as_a_dense_solve_would():
@@ -839,7 +846,7 @@ def test_opposite_tones_cancel():
 
 
 def test_power_solver_adds_in_power():
-    sp = combiner(180).simulate().incident("l.in")
+    sp = combiner(180).simulate(Settings(coherent=False)).incident("l.in")
     assert not sp.phased
     (x,) = sp.combined()
     assert not x.phased and x.power_dbm == pytest.approx(0.0, abs=1e-6) == x.power_sum_dbm
@@ -883,13 +890,13 @@ def test_if_products_on_one_frequency_match_td():
 def test_cli_combine(capsys):
     from hetsim.cli import main
     band = ["run", str(VHF), "-p", "ifamp.out", "--band", "10.6MHz:10.8MHz", "--combine"]
-    assert main(band) == 0
+    assert main(band + ["--phase", "power"]) == 0
     out = capsys.readouterr().out
     assert "added in power" in out and "(5)" in out
-    assert main(band + ["--phase", "coherent"]) == 0
+    assert main(band) == 0
     out = capsys.readouterr().out
     assert "added with phase" in out and "-44.76" in out
-    assert main(band + ["--phase", "coherent", "--json"]) == 0
+    assert main(band + ["--json"]) == 0
     (x,) = json.loads(capsys.readouterr().out)["lines"]["ifamp.out"]
     assert x["power_dbm"] == pytest.approx(-44.76, abs=0.02)
 

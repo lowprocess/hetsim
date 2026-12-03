@@ -38,9 +38,9 @@ def main(argv=None):
     r.add_argument("--combine", action="store_true",
                    help="one row per frequency: products that land together added (with their phases in the "
                         "coherent solver; see settings: coherent)")
-    r.add_argument("--phase", choices=["auto", "coherent", "power"],
-                   help="tone solver: coherent tracks phase, power adds in power, auto picks coherent when "
-                        "something reflects (default: the netlist's settings: coherent)")
+    r.add_argument("--phase", choices=["coherent", "power"],
+                   help="tone solver: coherent (the default) tracks phase; power adds in power, a quicker estimate "
+                        "(default: the netlist's settings: coherent)")
     r.add_argument("--json", action="store_true")
     r.add_argument("--plot", help="save a spectrum plot (png/svg/pdf) of the first port")
     r.add_argument("--sweep", action="store_true",
@@ -192,7 +192,7 @@ def main(argv=None):
         return _run_pll(a, circuit)
 
     if a.cmd == "run" and a.phase:
-        st.coherent = {"auto": None, "coherent": True, "power": False}[a.phase]
+        st.coherent = a.phase == "coherent"
 
     if a.cmd == "run" and a.solver == "td":
         return _run_td(a, circuit, st)

@@ -39,10 +39,10 @@ class Line(TwoPort):
     z0        characteristic impedance in ohms. Default: the system's 50, a matched line. Any other value
               makes the line a transformer: its ends reflect, and what a port sees depends on its length.
 
-    A circuit with a line uses the coherent solver, since a delay means nothing in power alone. Without
-    z0, the line itself is matched and mismatches are the `vswr` of what it joins, or its own `vswr`.
+    A delay means nothing in power alone, so the power solver (settings: coherent: false) passes a line
+    as its loss. Without z0, the line itself is matched and mismatches are the `vswr` of what it joins,
+    or its own `vswr`.
     """
-    needs_coherent = True
 
     def __init__(self, delay_ns=None, length_m=None, velocity_factor=0.66, loss_db=0.0, loss_freq=None, z0=None,
                  vswr=None):
@@ -210,7 +210,6 @@ class Filter(TwoPort):
         if self.reactive:
             self.params["vswr"] = vswr
             self.gamma2 = {"in": (None, 0.0), "out": (None, 0.0)}   # reflection() below gives the values
-            self.needs_coherent = True      # a stopband loop is near total, which only a direct solve handles
         self.response = _RESPONSES[response.lower()]
         self.family = _FAMILIES[family.lower()]
         self.order = int(order)

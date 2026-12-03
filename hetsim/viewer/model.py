@@ -41,7 +41,7 @@ CHOICES = {
 BOOLS = {"harmonics", "resistor_noise", "dither"}
 # blocks whose vswr can be their own reflection instead of a number: the viewers offer it as a choice
 REFLECTIONS = {"filter": "reactive", "sparam": "file"}
-COHERENT = {"auto": None, "coherent": True, "power": False}   # settings.coherent, as the viewers name it
+COHERENT = {"coherent": None, "power": False}   # settings.coherent, as the viewers name it (None: the default)
 SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
         "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r1"}   # a loop filter's components: edit them in the netlist
 INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus", "seed"}
@@ -637,7 +637,7 @@ def _set_settings(d: dict, kv: dict) -> None:
 def coherent_name(d: dict) -> str:
     """The netlist's settings.coherent as the viewers name it."""
     v = (d.get("settings") or {}).get("coherent")
-    return "auto" if v is None else "coherent" if v else "power"
+    return "power" if v is False else "coherent"
 
 
 def apply_edits(base: dict, edits: dict, resolution: float | None,
@@ -647,7 +647,7 @@ def apply_edits(base: dict, edits: dict, resolution: float | None,
     d = copy.deepcopy(base)
     snapped = {}
     for block, kv in (edits or {}).items():
-        if block == "@settings":   # run settings ({"coherent": "auto" | "coherent" | "power"})
+        if block == "@settings":   # run settings ({"coherent": "coherent" | "power"})
             _set_settings(d, kv)
             continue
         spec = d["blocks"].get(block)
@@ -976,9 +976,7 @@ class ViewerModel:
             tone_result = c.simulate(st)
             t_tone = time.perf_counter() - t_tone
             out["notes"] = [pll_line(p) for p in tone_result.plls.values() if p.locked]
-            # which tone solver ran: the coherent one tracks phase through reflections
-            out["coherent"] = bool(st.coherent or (st.coherent is None
-                                                   and any(b.needs_coherent for b in c.blocks.values())))
+            out["coherent"] = st.coherent is not False      # which tone solver ran: power is an estimate
             tone_spec = tone_result.incident(probe) if incident else tone_result[probe]
             fund = fundamental_test(c)
             out["tone"] = [{"f": t.freq, "p": t.power_dbm, "label": t.label, "order": t.order, "fund": fund(t.vec)}

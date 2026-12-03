@@ -9,6 +9,70 @@ In priority order:
 1. **Choices for reactive filters.** Add a setting for series-first or shunt-first ladders, which have opposite reflection signs, and make the 0.1 dB best stopband return loss a parameter.
 2. **Per-port reflections in the viewers.** A `vswr` given per port, or as a table against frequency, and the coherent solver's `tol_deg`, are edited in the netlist only.
 
+## Towards one general engine
+
+Much of what's under Limitations comes from the same physics being written more than once: two tone
+solvers and a time-domain solver, each block's tone model in `blocks/` and its time-domain model in
+`td/models.py`, a separate noise trace, and a loop model in `pll.py` that walks the circuit by block kind.
+Rules keep them in step: the IM3 line, `im_max_tones`, spur tables, the strongest tone as the LO, and
+tests that compare one engine with another. The plan is to remove those rules by having one model of
+each block and one engine that takes everything from it, in five stages. Each stage stands on its own
+and keeps the labelled, per-product output that the viewers depend on.
+
+**Stage 1: one tone solver.** *(done)* The coherent solver is the tone solver. The power solver stays
+only as an estimate on request (`coherent: false`, `--phase power`, the viewers' Phase menu), and the
+`auto` choice and the rule behind it (a `line` or a reactive filter switches phase on) are gone. This
+removes the differences between the two: in-power sums that average out ripple, IM from several stages
+that reads optimistic, and pruning that works differently.
+
+**Stage 2: harmonic balance from one block model.** Each nonlinear block gets one behavioural model, a
+function of time: a polynomial or an AM-AM/AM-PM curve fitted to the datasheet figures (gain, IP3, IP2,
+P1dB), plus its linear S-parameters. The tone solver evaluates it on a grid of mixing vectors, the
+integer combinations of the source tones, truncated by order and by level, by FFT over a set of
+sample points. The time-domain solver calls the same function on its samples.
+- Removes: the two-tone rule and `im_max_tones`, IM3 held on its 3:1 line, HD2 and HD3 added on their
+  own, compression worked out from total power, and most of `td/models.py` as a second implementation.
+- Gains: IM5, triple beats and a real compression curve, with the same answer from both solvers.
+- Keeps: a label on each bin, since the grid is indexed by mixing vector. Products that coincide in
+  frequency become one bin, which is what's physical, with each one's share still listed.
+- Risks: the grid's size with many tones (24 strong tones to order 5 is far too many without pruning),
+  and convergence near compression. A measured spur table doesn't fit a polynomial, so it stays as an
+  override.
+- Done when: the tone and time-domain solvers agree on IM3, IM5 and compression in the two-tone and
+  VHF examples, and the viewers update as fast as they do now.
+
+**Stage 3: mixers driven by their LO waveform.** A mixer becomes a time-varying linear block: the
+solved LO, through the mixer's switch or diode law, gives the conversion matrix between sidebands.
+- Removes: the strongest tone as the LO, the ideal switching signs on LO harmonics, and the closed form
+  inside `iq_mixer`, which becomes two mixers and a 90° hybrid, so filters inside the I and Q branches
+  and two ADCs become possible.
+- Gains: LO harmonics with their own phases, conversion that changes with LO drive, and a blocker on the
+  LO port that acts as one.
+- Risks: a mixer with no device model needs a sensible default. The spur table stays as an override.
+
+**Stage 4: noise around the large-signal solution.** Noise becomes a small-signal analysis around the
+stage 2 solution, with each noise source's correlation between sidebands kept: the conversion-matrix
+method for noise in a periodically driven circuit.
+- Removes: the in-power noise trace, phase noise as a separate set of skirts, reciprocal mixing as its
+  own analysis, and flicker as a scale on each block's own noise.
+- Gains: noise correlated across reflections, LO wideband noise converted by the mixer, flicker noise
+  converted up onto a carrier, and a line's ripple in the noise figure.
+- Done when: the noise figure and noise floor match stage 1's on the examples where nothing reflects,
+  and match a time-domain run with noise where something does.
+
+**Stage 5: loops as ordinary blocks.** The VCO gets a tuning port, and the detector, dividers and loop
+filter are blocks like any other. The lock transient runs in the time-domain solver or an envelope
+version of it. The loop's bandwidth, margin and noise shaping come from linearising the circuit around
+its solution, not from tracing it by block kind.
+- Removes: the 23 checks on block kind in `pll.py`, the averaged lock transient, the rules about which
+  blocks pass phase, and the VCO fixed in place before the tone solve.
+- Gains: ripple inside a reference cycle, sampling and folding as they happen, and any topology the
+  blocks can be wired into.
+- Risks: speed. A transient over 10⁴ to 10⁶ reference cycles is slow, so the phase-domain model stays as
+  the fast path, generated from the circuit and checked against the transient.
+
+Stages 2 and 3 make the most difference to results; 4 and 5 depend on 2.
+
 ## Limitations
 
 ### Reflections and phase
@@ -21,14 +85,13 @@ In priority order:
 - **`ideal_filter` can't be reactive.** A brick wall has no phase to derive. `splitter`, `attenuator` and other blocks take only a plain `vswr`.
 - **`sparam` is 2-port only.** It reads Touchstone v1 `.s2p` data. Outside the file's range it holds the edge value and warns.
 
-### Tone solvers
+### Tone solver
 
-- **Products on one frequency are summed only on request.** The table lists them separately; `--combine` adds them per frequency (as phasors in the coherent solver, in power otherwise). The budget, `responses` and the optimiser still work per product.
-- **The power solver adds in power.** That gives the average of any ripple, and reads optimistic on IM from several stages. The coherent solver and the budget's cascade don't have this problem.
-- **The two prune differently.** The power solver drops products below the floor as it goes, so the coherent solver can list more tones.
-- **Two-tone nonlinearity.** It uses the strongest `im_max_tones` tones (default 24) and has no triple beats. The time-domain solver has both.
-- **IM3 stays on its 3:1 line.** The tone model has no IM5 or compression bend. The time-domain solver shows them.
-- **LO model.** The strongest tone at a mixer's LO port is the LO, and other tones there only leak.
+- **Products on one frequency are summed only on request.** The table lists them separately; `--combine` adds them per frequency (as phasors, or in power from the power solver). The budget, `responses` and the optimiser still work per product.
+- **The power solver is an estimate.** Run only on request (`coherent: false`), it adds in power, which gives the average of any ripple and reads optimistic on IM from several stages, and it drops products below the floor as it goes, so it can list fewer tones. It stays until stage 2 makes the tone solver fast enough for everything it's used for.
+- **Two-tone nonlinearity** (stage 2). It uses the strongest `im_max_tones` tones (default 24) and has no triple beats. The time-domain solver has both.
+- **IM3 stays on its 3:1 line** (stage 2). The tone model has no IM5 or compression bend. The time-domain solver shows them.
+- **LO model** (stage 3). The strongest tone at a mixer's LO port is the LO, and other tones there only leak.
 
 ### Time-domain solver
 

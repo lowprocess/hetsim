@@ -67,7 +67,7 @@ python -m hetsim budget examples/vhf_noise_match.yaml --tone RF --bw 200kHz --va
 # Monte Carlo over the netlist's tolerances, with yield against limits
 python -m hetsim tolerance examples/vhf_noise_match.yaml --tone RF --bw 200kHz --runs 100 --spec 'nf_db<=3.2'
 
-# a cable: reflections with real phase, in the coherent solver
+# a cable: reflections with real phase
 python -m hetsim match examples/vhf_cable.yaml --port coax.in --range 88MHz:108MHz --points 11
 python -m hetsim run examples/vhf_cable.yaml -p iff.out --band 10MHz:12MHz
 

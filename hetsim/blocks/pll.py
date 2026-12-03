@@ -670,12 +670,17 @@ class LoopFilter(TwoPort):
         return []          # a tuning line: not a path for RF noise or match
 
     def respond(self, incident, ctx):
+        self.generate(incident, None, ctx)
         if self.zpk is None:
-            if len(incident["in"]):
-                ctx.warn("this loop filter is given by bw and phase margin, which only mean something inside a "
-                         "phase-locked loop; here it passes nothing. Give it components (c1, r2, c2...) to use it alone")
             return {}
         return {"out": incident["in"].shaped(self.s21_db)}
+
+    def generate(self, incident, op, ctx):
+        """Nothing: the filter is linear (linear_c). Only its warning, when it has no network to pass a signal."""
+        if self.zpk is None and len(incident["in"]):
+            ctx.warn("this loop filter is given by bw and phase margin, which only mean something inside a "
+                     "phase-locked loop; here it passes nothing. Give it components (c1, r2, c2...) to use it alone")
+        return {}
 
 
 # ---------------------------------------------------------------- divider, multiplier, comb

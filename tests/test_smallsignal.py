@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hetsim import (Amplifier, Attenuator, Circuit, Filter, IdealFilter, Load, Mixer, Source, Splitter, from_dict,
+from hetsim import (Amplifier, Attenuator, Circuit, Filter, IdealFilter, Load, Mixer, Settings, Source, Splitter, from_dict,
                     match_sweep, mismatch_report, noise_figure, noise_sweep, port_match, to_dict)
 from hetsim.cli import main
 from hetsim.smallsignal import KT0_DBM_HZ, noise_floor
@@ -55,13 +55,14 @@ def test_no_vswr_reflects_nothing():
     assert len(chain(Load(vswr=1)).simulate().incident("ant.out")) == 0
 
 
-def test_bounces_between_two_ports_add_in_power():
+def test_power_solver_adds_bounces_in_power():
     c = Circuit()
     c.add("ant", Source(freq="100MHz", power=-60, name="RF", vswr=3))
     c.add("l", Load(vswr=3))
     c.chain("ant", "l")
     k = gamma(3) ** 4
-    assert c.simulate().incident("l.in").power("RF") == pytest.approx(-60 - 10 * math.log10(1 - k), abs=0.01)
+    st = Settings(coherent=False)
+    assert c.simulate(st).incident("l.in").power("RF") == pytest.approx(-60 - 10 * math.log10(1 - k), abs=0.01)
 
 
 def test_reflection_passes_back_through_blocks():

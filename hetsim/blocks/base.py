@@ -96,7 +96,6 @@ def parse_corner(x, what: str = "flicker_corner"):
 
 class Block:
     kind = "block"
-    needs_coherent = False            # phase is the point of this block: its circuits use the coherent solver
     td_linear = False                 # linear_c() is all it does, so the time-domain network solve needn't call it
     ports: tuple[str, ...] = ()
     controls: tuple[str, ...] = ()   # ports that carry no RF (X/Y plot wiring); wired only to each other
