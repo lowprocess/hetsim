@@ -10,12 +10,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from . import theme
-from .tracks import interp_track, rbw_trace, step_at
+from .tracks import interp_track, noise_at, rbw_trace, step_at
 
 
 @dataclass
@@ -32,6 +33,7 @@ class ViewState:
     sw_sel: str | None = None     # one band-sweep track shown
     sw_out: tuple | None = None   # output-grid range for the sweep steps
     view: tuple | None = None     # zoomed frequency range
+    noise: bool = False           # draw the thermal floor at the probe
     extra: dict = field(default_factory=dict)
 
 
@@ -148,9 +150,17 @@ class SpectrumPlot(QWidget):
 
         # legend, in a band above the plot (wrapped to the width)
         items = [("series-1", "tone solver" if self.s.solver == "tone" else "time domain (FFT bin)", "dot")]
+        noise = self.s.data.get("noise") if self.s.noise and self.s.data else None
+        noise = noise if noise and len(noise["f"]) else None
+        # without an RBW the floor is its own line: per Hz beside tones, per bin beside FFT bins
+        noise_bw = 1.0 if self.s.solver == "tone" else (self.s.data or {}).get("resolution") or self.s.resolution
         if self.s.rbw:
             pn = ", phase noise" if self.s.extra.get("pn_on") and self.s.data and self.s.data.get("has_pn") else ""
-            items.insert(0, ("text-primary", f"RBW {fmt_f(self.s.rbw, 3)} trace (Gaussian, peak detector{pn})", "line"))
+            th = ", thermal noise" if noise else ""
+            items.insert(0, ("text-primary", f"RBW {fmt_f(self.s.rbw, 3)} trace (Gaussian, peak detector{pn}{th})", "line"))
+        elif noise:
+            items.append(("text-secondary", "thermal noise (dBm/Hz)" if noise_bw == 1 else
+                          f"thermal noise in a {fmt_f(noise_bw, 3)} bin", "dash"))
         if any_fund:
             items.append(("series-2", "fundamental mixer products", "dot"))
         if marks:
@@ -268,13 +278,27 @@ class SpectrumPlot(QWidget):
         if self.s.rbw and self.s.data:
             n = max(200, round(pw))
             skirts = self.s.data.get("skirts") if self.s.solver == "tone" else None
-            tr = rbw_trace(x0, x1, n, [(st["f"], st["p"]) for st in stems], self.s.rbw, skirts, self.s.data.get("pn"))
+            tr = rbw_trace(x0, x1, n, [(st["f"], st["p"]) for st in stems], self.s.rbw, skirts, self.s.data.get("pn"),
+                           noise)
             path = QPainterPath()
             for i, v in enumerate(tr):
                 pt = QPointF(PAD_L + (i + 0.5) / n * pw, Y(v))
                 path.lineTo(pt) if i else path.moveTo(pt)
             qp.setBrush(Qt.BrushStyle.NoBrush)
             qp.setPen(QPen(theme.c("text-primary"), 1.5))
+            qp.drawPath(path)
+        if noise and not self.s.rbw:
+            n = max(200, round(pw))
+            fs = x0 + np.arange(n + 1) / n * (x1 - x0)
+            lv = noise_at(noise, fs) + 10 * math.log10(noise_bw)
+            path = QPainterPath()
+            for i, v in enumerate(lv):
+                pt = QPointF(PAD_L + i / n * pw, Y(float(v)))
+                path.lineTo(pt) if i else path.moveTo(pt)
+            pen = QPen(theme.c("text-secondary"), 1.5)
+            pen.setDashPattern([5, 4])
+            qp.setBrush(Qt.BrushStyle.NoBrush)
+            qp.setPen(pen)
             qp.drawPath(path)
         if marks:   # tone overlay rings (shape, not hue, sets them apart)
             qp.setBrush(Qt.BrushStyle.NoBrush)
@@ -313,6 +337,11 @@ class SpectrumPlot(QWidget):
             elif shape == "line":
                 qp.setPen(QPen(colr, 2))
                 qp.drawLine(QPointF(lx - 6, y), QPointF(lx + 6, y))
+            elif shape == "dash":
+                pen = QPen(colr, 1.5)
+                pen.setDashPattern([3, 2])
+                qp.setPen(pen)
+                qp.drawLine(QPointF(lx - 8, y), QPointF(lx + 8, y))
             else:
                 qp.setPen(QPen(colr, 1.5))
                 qp.setBrush(Qt.BrushStyle.NoBrush)

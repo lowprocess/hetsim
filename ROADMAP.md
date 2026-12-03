@@ -40,7 +40,7 @@ In priority order:
 - **Noise figure adds in power.** Correlated noise across reflections is approximate, and a line's ripple doesn't appear in the NF.
 - **LO noise isn't in the noise figure.** LO wideband noise isn't converted by the mixer there, and phase noise has its own analysis.
 - **Sources of noise.** It is T0 thermal plus `nf_db`, flat with frequency, and the source is always at T0. There is no flicker noise.
-- **No noise on a spectrum.** Neither solver draws a noise floor.
+- **The noise floor is thermal only.** It adds in power like the noise figure, and phase noise is drawn separately, as skirts. The time-domain solver's own record has no noise in it.
 
 ### Receiver blocks
 

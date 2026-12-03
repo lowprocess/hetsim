@@ -97,6 +97,12 @@ class MainWindow(QMainWindow):
         self.pn.setToolTip("Include the sources' phase noise (seen through the RBW trace)")
         self.pn.toggled.connect(self._pn_changed)
         self.pn_act = tb.addWidget(self.pn)
+        self.noise = QCheckBox("Noise")
+        self.noise.setToolTip("The thermal noise floor at the probe: every block's noise traced through gain, filters "
+                              "and mixers. In the RBW trace when RBW is on; otherwise a dashed line per Hz, or per FFT "
+                              "bin in the time domain")
+        self.noise.toggled.connect(self._noise_changed)
+        tb.addWidget(self.noise)
         tb.addWidget(QLabel("  Floor "))
         self.floor = QDoubleSpinBox()
         self.floor.setRange(-400, 100)
@@ -413,7 +419,8 @@ class MainWindow(QMainWindow):
         return {
             "params": self.panel.collect(), "probe": self.probe, "incident": self.vs.incident,
             "solver": self.vs.solver, "resolution": self.vs.resolution, "sweep_points": self.sweep_pts,
-            "rbw": rbw, "phase_noise": self.pn_on,
+            "rbw": rbw, "phase_noise": self.pn_on, "noise": self.vs.noise,
+            "noise_band": list(self.vs.view) if self.vs.view else None,
             # with an RBW, lines below the floor can still add up inside it: ask for them too
             "min_dbm": self.vs.floor - (max(0.0, 10 * math.log10(rbw / self.vs.resolution)) + 10 if rbw else 0),
             "sweep_out": self.vs.sw_out and {"anchor": self.vs.sw_sel, "fmin": self.vs.sw_out[0],
@@ -509,6 +516,10 @@ class MainWindow(QMainWindow):
 
     def _pn_changed(self, on):
         self.pn_on = on
+        self.simulate()
+
+    def _noise_changed(self, on):
+        self.vs.noise = on
         self.simulate()
 
     def _floor_changed(self, v):

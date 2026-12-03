@@ -471,3 +471,35 @@ def test_viewer_offers_vswr_and_nf():
     assert g["a"]["vswr"]["value"] == 1.5 and g["a"]["vswr"]["unit"] == ":1" and g["a"]["nf_db"]["value"] == 2
     assert "vswr" not in g["t"]                      # per-port: edited in the netlist
     assert g["l"]["vswr"]["enabled"] is False and g["s"]["vswr"]["enabled"] is False
+
+
+# ---------------------------------------------------------------- noise floor on a spectrum
+VHF = Path(__file__).parent.parent / "examples" / "vhf_single_conversion.yaml"
+
+
+def test_noise_floor_is_the_noise_figures_output_density():
+    from hetsim import load, noise_floor
+    c, st = load(VHF)
+    nf = noise_floor(c, "ifamp.out", "10MHz", "11.5MHz", settings=st, points=31)
+    out = noise_figure(c, "ant", "ifamp.out", settings=st).noise_out_dbm
+    assert nf.at(10.7e6) == pytest.approx(out, abs=0.01) and out == pytest.approx(-142.12, abs=0.01)
+    # the 200 kHz IF filter's passband is found, and outside it the floor falls to kT0 through the IF
+    # amplifier's 20 dB (it has no nf_db)
+    assert len(nf.freqs) > 31 and nf.dbm_hz.min() == pytest.approx(KT0_DBM_HZ + 20, abs=0.01)
+    assert nf.in_bandwidth(1e3)[0] == pytest.approx(nf.dbm_hz[0] + 30)
+    # arriving at the LNA: the antenna's kT0, a little moved by what the LNA's noise sends back
+    inc = noise_floor(c, "lna.in", "90MHz", "110MHz", settings=st, incident=True, points=5)
+    assert inc.dbm_hz == pytest.approx(KT0_DBM_HZ, abs=0.1)
+    with pytest.raises(ValueError, match="fmin < fmax"):
+        noise_floor(c, "ifamp.out", 2e6, 1e6, settings=st)
+
+
+def test_viewer_sends_the_noise_floor():
+    from hetsim.viewer import ViewerModel
+    m = ViewerModel.from_file(VHF)
+    out = m.simulate({"probe": "ifamp.out", "solver": "tone", "params": {}, "noise": True, "noise_band": [10e6, 11.5e6]})
+    f, d = np.array(out["noise"]["f"]), np.array(out["noise"]["dbm_hz"])
+    assert f.min() >= 10e6 and f.max() <= 11.5e6 and np.interp(10.7e6, f, d) == pytest.approx(-142.12, abs=0.05)
+    assert "noise" not in m.simulate({"probe": "ifamp.out", "solver": "tone", "params": {}})
+    whole = m.simulate({"probe": "ifamp.out", "solver": "tone", "params": {}, "noise": True})   # 0 to past the tones
+    assert whole["noise"]["f"][-1] > max(t["f"] for t in whole["tone"])

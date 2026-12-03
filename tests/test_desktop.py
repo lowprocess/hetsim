@@ -13,7 +13,7 @@ from PySide6.QtCore import QEvent, QPointF, QSettings, Qt  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from hetsim.desktop.tracks import auto_layout, interp_track, pn_at, rbw_trace, route, step_at  # noqa: E402
+from hetsim.desktop.tracks import auto_layout, interp_track, noise_at, pn_at, rbw_trace, route, step_at  # noqa: E402
 from hetsim.viewer import ViewerModel  # noqa: E402
 
 VHF = Path(__file__).parent.parent / "examples" / "vhf_single_conversion.yaml"
@@ -38,6 +38,15 @@ def test_rbw_trace_and_profile():
     assert pn_at(prof, 1e4) == pytest.approx(-100) and pn_at(prof, 1e6) is None
     assert step_at([{"LO": 100.0}, {"LO": 110.0}], 0.25) == {"LO": 102.5}
 
+
+def test_rbw_trace_adds_the_noise_floor():
+    noise = {"f": [0, 1e6, 2e6], "dbm_hz": [-170, -150, -170]}
+    assert noise_at(noise, 0.5e6) == pytest.approx(-160) and noise_at(noise, 5e6) == -170   # held beyond the end
+    tr = rbw_trace(0, 2e6, 2000, [], 10e3, noise=noise)
+    bn = 10 * math.log10(1.0645 * 10e3)
+    assert tr[1000] == pytest.approx(-150 + bn, abs=0.1) and tr[0] == pytest.approx(-170 + bn, abs=0.1)
+    tr = rbw_trace(0, 2e6, 2000, [(1e6, -20.0)], 10e3, noise=noise)
+    assert max(tr) == pytest.approx(-20, abs=0.01)                 # a tone stands above it
 
 def test_auto_layout_and_route():
     blocks = [{"name": "ant", "ports": ["out"]}, {"name": "mix", "ports": ["rf", "lo", "if"]},
@@ -96,6 +105,16 @@ def test_window_simulates_and_draws(win):
     assert win.vs.data["tone"] and win.plot.points and len(win.sch.blocks) == 7 and len(win.sch.wires) == 6
     assert win.probe == "ifamp.out" and "N = 21504" in win.status.text()
 
+
+def test_window_draws_the_noise_floor(win):
+    win.noise.setChecked(True)
+    noise = win.vs.data["noise"]
+    assert noise["f"] and min(noise["dbm_hz"]) < -150 < max(noise["dbm_hz"]) < -140
+    _paint(win)                                                    # the dashed floor, per Hz
+    win.rbw.setCurrentIndex(win.rbw.count() - 1)
+    _paint(win)                                                    # and inside the RBW trace
+    win.noise.setChecked(False)
+    assert "noise" not in win.vs.data
 
 def test_slider_edit_resimulates(win):
     win.panel.show_block("lna")

@@ -394,6 +394,82 @@ def noise_sweep(circuit: Circuit, source: str, port, band=None, tone=0, settings
 
 
 # ---------------------------------------------------------------- port match
+@dataclass
+class NoiseFloor:
+    """Thermal noise leaving (or, with incident, arriving at) a port, against frequency: the floor under a spectrum.
+
+    Every block's own noise and every termination at T0, traced to the port through gain, filters,
+    conversions and reflections in power, as the noise figure is. Phase noise isn't in it: that has its own
+    skirts. kt0 is the density in units of kT0 (1 is a matched load at 290 K, -174 dBm/Hz)."""
+    port: str
+    freqs: np.ndarray
+    kt0: np.ndarray
+
+    @property
+    def dbm_hz(self) -> np.ndarray:
+        with np.errstate(divide="ignore"):
+            return KT0_DBM_HZ + 10 * np.log10(self.kt0)
+
+    def in_bandwidth(self, bw: float) -> np.ndarray:
+        """dBm in a bandwidth bw (an analyser's noise bandwidth, or an FFT bin)."""
+        return self.dbm_hz + 10 * math.log10(bw)
+
+    def at(self, f) -> np.ndarray:
+        """dBm/Hz at f, between the points worked out (interpolated in dB)."""
+        return np.interp(f, self.freqs, self.dbm_hz)
+
+
+def noise_floor(circuit: Circuit, port, fmin, fmax, settings: Settings | None = None, nominal=None,
+                incident: bool = False, points: int = 41, log: bool | None = None,
+                max_points: int = MAX_BAND_POINTS) -> NoiseFloor:
+    """The thermal noise density at a port from fmin to fmax, at `points` frequencies (spaced logarithmically
+    over more than two decades, unless `log` says) and more wherever it moves by over 1 dB between two, as a
+    filter's edge makes it. `nominal`: the tone solve that sets the operating point (LOs), to save repeating it."""
+    fmin, fmax = parse_freq(fmin), parse_freq(fmax)
+    if not 0 <= fmin < fmax:
+        raise ValueError("a noise floor needs 0 <= fmin < fmax")
+    nominal = nominal or circuit.simulate(_settings(settings))
+    ref = circuit.port(port, "out")
+    if incident:   # what arrives at a port left the far end of its wire
+        peer = circuit.wires.get(circuit.port(port, "in"))
+        if peer is None:
+            return NoiseFloor(str(port), np.array([fmin, fmax]), np.zeros(2))
+        ref = peer
+
+    def density(f: float) -> float:
+        tr = _Trace(circuit, nominal, ref, f)
+        total = sum(tr.x[k] * circuit.blocks[n].noise_emission(q, fv, tr.ops[n])
+                    for k, ((n, q), fv) in enumerate(tr.nodes) if tr.expanded[k] and tr.x[k] > 0)
+        return total + sum(x for _, _, x in tr.terms)
+
+    lo = max(fmin, fmax * 1e-9)
+    if log is None:
+        log = fmax / lo > 100
+    grid = list(np.geomspace(lo, fmax, points) if log else np.linspace(lo, fmax, points))
+    # a passband narrower than the grid would fall between its points: start from where things are, the
+    # tones at the port and every filter's centre and edges, and refine out from there
+    tones = nominal.incident(circuit.port(port, "in")) if incident else nominal[circuit.port(port, "out")]
+    grid += [t.freq for t in tones.strongest(100)]
+    for b in circuit.blocks.values():
+        wn = getattr(b, "_wn", None)              # an analytic filter's edges (rad/s), and a band's centre
+        if wn is not None:
+            e = list(np.atleast_1d(wn) / (2 * math.pi))
+            grid += e + ([math.sqrt(e[0] * e[1])] if len(e) == 2 else [])
+        grid += [v for v in (getattr(b, "fmin", None), getattr(b, "fmax", None)) if isinstance(v, (int, float))]
+    pts = {float(f): density(float(f)) for f in grid if fmin <= f <= fmax}
+    db = lambda x: 10 * math.log10(max(x, 1e-30))  # noqa: E731
+    for _ in range(40):   # refine where a filter's edge or a passband moves it
+        fs = sorted(pts)
+        new = [(x + y) / 2 for x, y in zip(fs, fs[1:])
+               if y - x > MIN_BAND_STEP_HZ and abs(db(pts[x]) - db(pts[y])) > REFINE_DB]
+        if not new or len(pts) + len(new) > max_points:
+            break
+        for f in new:
+            pts[f] = density(f)
+    fs = np.array(sorted(pts))
+    return NoiseFloor(str(port), fs, np.array([pts[f] for f in fs]))
+
+
 def _phased_reflection(circuit: Circuit, nominal, ref, f: float, prune=1e-9, max_nodes=20000) -> complex:
     """Complex reflection looking into `ref` at f, with its wire cut: every path back, with its phase.
 

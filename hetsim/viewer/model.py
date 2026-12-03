@@ -23,6 +23,7 @@ from ..blocks import REGISTRY, SPUR_PRESETS
 from ..blocks.sources import MODES, SPACINGS, SWEEP_POINTS, WIDEBAND_POINTS, ToneSpec, parse_band, parse_phase_noise
 from ..circuit import Settings
 from ..netlist import from_dict, to_dict
+from ..smallsignal import noise_floor
 from ..units import fmt_freq, parse_db, parse_freq, parse_si
 
 FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco", "loss_freq"}
@@ -924,6 +925,16 @@ class ViewerModel:
             out["tone"] = [{"f": t.freq, "p": t.power_dbm, "label": t.label, "order": t.order, "fund": fund(t.vec)}
                            for t in tone_spec if t.power_dbm >= min_dbm]
             warn = tone_result.warning_text()
+            if req.get("noise"):   # the thermal floor under the spectrum: every block's noise traced to the probe
+                band = req.get("noise_band")
+                hi = max((t.freq for t in tone_spec if t.power_dbm >= min_dbm), default=1e6) * 1.05
+                lo_f, hi_f = (float(band[0]), float(band[1])) if band else (0.0, hi)
+                try:
+                    fl = noise_floor(c, probe, max(lo_f, 0.0), hi_f, st, nominal=tone_result, incident=incident,
+                                     points=101, log=False, max_points=400)
+                    out["noise"] = {"f": fl.freqs.round(3).tolist(), "dbm_hz": fl.dbm_hz.round(3).tolist()}
+                except ValueError as e:
+                    warn = (warn + "\n" if warn else "") + f"noise floor: {e}"
             dets = {n: b for n, b in c.blocks.items() if b.kind == "detector"}
             out["detectors"] = {n: _reading(b, tone_result.incident((n, "in"))) for n, b in dets.items()}
             swept = [t for b in c.blocks.values() for t in getattr(b, "sweep_specs", lambda: [])()]

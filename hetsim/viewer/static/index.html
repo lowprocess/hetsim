@@ -234,6 +234,7 @@ summary { transition: background 0.4s; }
       <option>100 kHz</option><option>300 kHz</option><option>1 MHz</option><option>3 MHz</option>
     </select></label>
   <label id="pnlab" style="display:none" title="Include the sources' phase noise (seen through the RBW trace)"><input type="checkbox" id="pnon" checked> Phase noise</label>
+  <label title="The thermal noise floor at the probe: every block's noise traced through gain, filters and mixers. In the RBW trace when RBW is on; otherwise a dashed line per Hz, or per FFT bin in the time domain"><input type="checkbox" id="noiseon"> Noise</label>
   <label>Floor <input type="number" id="floor" value="-160" step="10" style="width:70px"> dBm</label>
   <button id="schtoggle" class="on" title="Show or hide the schematic">Schematic</button>
   <button id="edit" title="Edit the netlist source">Netlist</button>
@@ -342,7 +343,7 @@ function unitFor(f) {
 // ------------------------------------------------------------------ state
 const S = {
   model: null, groups: [], probe: null, dir: "out", solver: "td",
-  resolution: 1e5, floor: -160, data: null, view: null, sweepPts: null, swSel: null, rbw: null, pn: true, swOut: null,
+  resolution: 1e5, floor: -160, data: null, view: null, sweepPts: null, swSel: null, rbw: null, pn: true, noise: false, swOut: null,
   busy: false, pending: false, points: [], drag: null,
   text: "", slidersDirty: false,
   pos: {}, sel: null, sv: { k: 1, tx: 40, ty: 40 }, undo: [],
@@ -619,6 +620,7 @@ function request() {
   return {
     params: collect(), probe: S.probe, incident: S.dir === "in", solver: S.solver,
     resolution: S.resolution, sweep_points: S.sweepPts, rbw: S.rbw, phase_noise: S.pn,
+    noise: S.noise, noise_band: S.view,
     sweep_out: S.swOut && { anchor: S.swSel, fmin: S.swOut[0], fmax: S.swOut[1], points: S.sweepPts },
     // with an RBW, lines below the floor can still add up inside it: ask for them too
     min_dbm: S.rbw ? S.floor - Math.max(0, 10 * Math.log10(S.rbw / S.resolution)) - 10 : S.floor,
@@ -753,7 +755,23 @@ function rbwTrace(x0, x1, n, lines, rbw) {
       mw[i] += Math.pow(10, (lvl + L + g) / 10) * bn;
     }
   }
+  const nz = noiseCurve();
+  if (nz) for (let i = 0; i < n; i++) mw[i] += Math.pow(10, noiseAt(nz, x0 + (i + 0.5) * df) / 10) * bn;
   return Array.from(mw, (v) => (v > 0 ? 10 * Math.log10(v) : -400));
+}
+
+// the thermal floor at the probe (dBm/Hz against frequency), when the Noise switch is on
+function noiseCurve() {
+  return S.noise && S.data && S.data.noise && S.data.noise.f.length ? S.data.noise : null;
+}
+
+function noiseAt(nz, f) {   // interpolated in dB between the points worked out; held beyond the ends
+  const fs = nz.f, v = nz.dbm_hz;
+  if (f <= fs[0]) return v[0];
+  if (f >= fs[fs.length - 1]) return v[v.length - 1];
+  let a = 0, b = fs.length - 1;
+  while (b - a > 1) { const m = (a + b) >> 1; if (fs[m] <= f) a = m; else b = m; }
+  return v[a] + (v[b] - v[a]) * (f - fs[a]) / (fs[b] - fs[a]);
 }
 
 function sweepTracks() {
@@ -869,9 +887,14 @@ function drawFFT() {
   const anyFund = inView.some((s) => s.fund) || tracks.some((pr) => (pr.src || pr).fund);
   const c1 = css("--series-1"), c3 = css("--series-3");
   const items = [[c1, S.solver === "tone" ? "tone solver" : "time domain (FFT bin)", "dot"]];
+  const nz = noiseCurve();
+  // without an RBW the floor is its own line: per Hz beside tones, per bin beside FFT bins
+  const nzBw = S.solver === "tone" ? 1 : (S.data && S.data.resolution) || S.resolution;
   if (S.rbw) {
     const pn = S.pn && S.data && S.data.has_pn ? ", phase noise" : "";
-    items.unshift([css("--text-primary"), `RBW ${fmtF(S.rbw, 3)} trace (Gaussian, peak detector${pn})`, "line"]);
+    items.unshift([css("--text-primary"), `RBW ${fmtF(S.rbw, 3)} trace (Gaussian, peak detector${pn}${nz ? ", thermal noise" : ""})`, "line"]);
+  } else if (nz) {
+    items.push([css("--text-secondary"), nzBw === 1 ? "thermal noise (dBm/Hz)" : `thermal noise in a ${fmtF(nzBw, 3)} bin`, "dash"]);
   }
   if (anyFund) items.push([css("--series-2"), "fundamental mixer products", "dot"]);
   if (marks.length) items.push([css("--text-muted"), "tone solver, power sum per bin", "ring"]);
@@ -987,6 +1010,17 @@ function drawFFT() {
     tr.forEach((v, i) => { const x = PAD.l + ((i + 0.5) / n) * pw, y = Y(v); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
     ctx.stroke();
   }
+  if (nz && !S.rbw) {
+    const n = Math.max(200, Math.round(pw)), add = 10 * Math.log10(nzBw);
+    ctx.strokeStyle = css("--text-secondary"); ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    for (let i = 0; i <= n; i++) {
+      const f = x0 + (i / n) * (x1 - x0), x = PAD.l + (i / n) * pw, y = Y(noiseAt(nz, f) + add);
+      if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
   // tone overlay (shape, not hue, sets it apart)
   if (marks.length) {
     ctx.strokeStyle = css("--text-muted"); ctx.lineWidth = 1.5;
@@ -1023,6 +1057,10 @@ function drawFFT() {
     ctx.beginPath();
     if (shape === "dot") { ctx.fillStyle = col; ctx.arc(x, y, 3.5, 0, 2 * Math.PI); ctx.fill(); }
     else if (shape === "line") { ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.moveTo(x - 6, y); ctx.lineTo(x + 6, y); ctx.stroke(); }
+    else if (shape === "dash") {
+      ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
+      ctx.moveTo(x - 8, y); ctx.lineTo(x + 8, y); ctx.stroke(); ctx.setLineDash([]);
+    }
     else { ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.arc(x, y, 5, 0, 2 * Math.PI); ctx.stroke(); }
     ctx.fillStyle = css("--text-secondary");
     ctx.fillText(text, x + 9, y);
@@ -1926,6 +1964,7 @@ function hookHeader() {
   $("swshow").addEventListener("change", () => { S.view = null; drawFFT(); });
   $("rbw").addEventListener("change", () => { S.rbw = $("rbw").value ? parseF($("rbw").value) : null; simulate(); });
   $("pnon").addEventListener("change", () => { S.pn = $("pnon").checked; simulate(); });
+  $("noiseon").addEventListener("change", () => { S.noise = $("noiseon").checked; simulate(); });
   $("swinterp").addEventListener("change", () => drawFFT());
   $("swpick").addEventListener("change", () => setSwSel($("swpick").value));
   // the plot's range; a view from 0 Hz starts the grid a little in (a product at 0 Hz is DC)

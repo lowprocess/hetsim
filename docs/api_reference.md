@@ -76,6 +76,7 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `phase_noise_skirts(circuit, ref)` | A list of `Skirt`: noise density around each product |
 | `noise_figure(circuit, source, port, band, tone)` | `NoiseFigure`: NF, gain, noise, budget, responses |
 | `noise_sweep(circuit, source, port, band, tone)` | `NoiseSweep`: NF at each sweep step |
+| `noise_floor(circuit, port, fmin, fmax, incident, points)` | `NoiseFloor`: thermal noise density at a port across a band (`dbm_hz`, `at(f)`, `in_bandwidth(bw)`) |
 | `port_match(circuit, port, freq)` | `PortMatch`: VSWR, return loss, mismatch loss, worst case |
 | `match_sweep(circuit, port, freqs)` | `MatchSweep`: the same across frequency |
 | `mismatch_report(circuit, tone=None)` | `MismatchReport`: both ends of every wire, with ripple |

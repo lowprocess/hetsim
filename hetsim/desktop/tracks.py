@@ -81,12 +81,13 @@ def pn_at(profile: list, off: float) -> float | None:
 
 
 def rbw_trace(x0: float, x1: float, n: int, lines: list[tuple[float, float]], rbw: float,
-              skirts: list | None = None, profiles: dict | None = None) -> np.ndarray:
+              skirts: list | None = None, profiles: dict | None = None, noise: dict | None = None) -> np.ndarray:
     """Swept-analyser view over [x0, x1] at n display points, in dBm.
 
     Each line (f, dBm) goes through a Gaussian RBW (-3 dB at +-rbw/2) with a peak detector per
     point (a line narrower than a point is not missed); phase-noise skirts (the server's
-    'skirts' records) add density x noise bandwidth. Summed in mW.
+    'skirts' records) and the thermal floor (its 'noise': f, dbm_hz) add density x noise bandwidth.
+    Summed in mW.
     """
     mw = np.zeros(n)
     df = (x1 - x0) / n
@@ -119,8 +120,15 @@ def rbw_trace(x0: float, x1: float, n: int, lines: list[tuple[float, float]], rb
                 continue
             level = lvl[j] + (lvl[j + 1] - lvl[j]) * (o - oa) / (ob - oa)
             mw[i] += 10 ** ((level + pn + g) / 10) * bn
+    if noise and len(noise["f"]):
+        mw += 10 ** (noise_at(noise, x0 + (np.arange(n) + 0.5) * df) / 10) * bn
     with np.errstate(divide="ignore"):
         return np.where(mw > 0, 10 * np.log10(np.maximum(mw, 1e-300)), -400.0)
+
+
+def noise_at(noise: dict, f) -> np.ndarray:
+    """The thermal floor in dBm/Hz at f: interpolated in dB between the points worked out, held beyond the ends."""
+    return np.interp(f, noise["f"], noise["dbm_hz"])
 
 
 # ---------------------------------------------------------------- schematic layout

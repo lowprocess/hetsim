@@ -340,6 +340,21 @@ The trace works backwards from the output around a tone-solver operating point:
 `noise_figure()` and `noise_sweep()` are the same from Python. Both viewers offer `nf_db` and a
 single-number `vswr` as parameters.
 
+`noise_floor(circuit, port, fmin, fmax)` is the thermal noise density at a port across a band: every
+block's noise and every termination at T0, traced through gain, filters, conversions and reflections as
+the noise figure is. At a product it gives the noise figure's `noise_out_dbm` exactly. It refines its
+grid wherever the floor moves by more than 1 dB, so a narrow IF passband isn't missed:
+
+```python
+from hetsim import load, noise_floor
+c, st = load("examples/vhf_single_conversion.yaml")
+fl = noise_floor(c, "ifamp.out", "10MHz", "11.5MHz", settings=st)
+fl.at(10.7e6)             # -142.1 dBm/Hz in the 200 kHz IF passband
+fl.in_bandwidth(30e3)     # dBm in a 30 kHz noise bandwidth, at each point
+```
+
+Both viewers' **Noise** switch draws it under the spectrum (see Live viewer).
+
 ## Receiver budget
 
 `hetsim budget` follows the signal path stage by stage and adds it up to sensitivity and
@@ -1054,6 +1069,11 @@ amplifier's OP1dB, have a checkbox that switches them in or out.
   added as density × noise bandwidth. The stems fade underneath and stay
   hoverable. The **Phase noise** switch (shown when a source has phase noise) turns
   it off for comparison.
+- **Noise floor.** The **Noise** switch draws the thermal noise floor at the probe as
+  a dashed line: per Hz on the tone solver's spectrum, and in one bin's bandwidth on
+  the time-domain solver's, where a tone's power is that of one bin too. With an RBW
+  it is added into the trace as density × noise bandwidth, as an analyser shows it.
+  It covers the zoomed span, or from 0 to just past the strongest tones.
 - **Mixer depth.** `max_order` on each mixer (a slider with an on/off box) limits
   the spur-table products it generates. It's also a speed control: on a two-mixer
   analyser chain, max order 4 took an update from 62 ms to 27 ms.
@@ -1202,7 +1222,7 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
 - Mixer LO harmonics have the signs of an ideal switching waveform, not a real mixer's own phases (see Reactive filters).
 - A `line` has a real `z0` but no dispersion beyond its loss, and no coupling to anything else.
-- Noise figure adds noise in power, and neither tone solver draws noise on a spectrum.
+- Noise figure and the noise floor add noise in power, so correlated noise across reflections is approximate.
 - The coherent tone solver doesn't sum different products on one frequency. The time-domain solver does.
 - A phase-locked loop's lock transient is an averaged phase-domain model, without the ripple inside a reference cycle.
 
