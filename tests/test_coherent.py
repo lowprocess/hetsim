@@ -671,3 +671,72 @@ def test_every_example_netlist_settles(path):
     c, st = load(path)
     r = c.simulate(st)
     assert r.converged and not r.warnings.get("<solver>")
+
+
+# ---------------------------------------------------------------- a line with its own impedance and loss
+def test_a_75_ohm_line_transforms_what_its_ends_see():
+    q = Line(delay_ns=2.5, z0=75)                   # a quarter wave at 100 MHz
+    g0 = (75 - 50) / (75 + 50)
+    assert q.reflection_c("in", 100e6) == pytest.approx(2 * g0 / (1 + g0 ** 2))
+    assert abs(q.s21_c(100e6)) ** 2 + abs(q.reflection_c("in", 100e6)) ** 2 == pytest.approx(1)   # lossless
+    assert abs(Line(delay_ns=5, z0=75).reflection_c("out", 100e6)) < 1e-12       # a half wave isn't there
+    assert Line(delay_ns=5).gamma2 == {} and Line(delay_ns=5, z0=50).gamma2 == {}  # the system's own: matched
+    # a quarter wave of 75 ohms turns a 100 ohm load (VSWR 2) into 75^2/100 = 56.25 ohms
+    c = Circuit("quarter wave")
+    c.add("s", Source(name="RF", freq=100e6, power=0))
+    c.add("t", q)
+    c.add("l", Load(vswr=2))
+    c.chain("s", "t", "l")
+    assert abs(port_match(c, "t.in", 100e6).gamma_c) == pytest.approx(6.25 / 106.25, rel=1e-6)
+
+
+def test_a_mismatched_line_agrees_between_the_solvers():
+    for delay in (1.7, 2.5, 5.0):
+        c = Circuit("between mismatches")
+        c.add("s", Source(name="RF", freq=100e6, power=0, vswr=1.2))
+        c.add("t", Line(delay_ns=delay, z0=75, loss_db=0.3))
+        c.add("l", Load(vswr=2))
+        c.chain("s", "t", "l")
+        want = c.simulate().incident("l.in").power("RF")
+        td = c.simulate_td(resolution="1MHz", fmax="400MHz")
+        assert dict(td.incident_spectrum("l.in").peaks(-200))[100e6] == pytest.approx(want, abs=1e-4)
+    # the length matters now: 0.23 dBm at a quarter wave, -0.02 at a half
+    levels = []
+    for delay in (2.5, 5.0):
+        c.replace("t", Line(delay_ns=delay, z0=75, loss_db=0.3))
+        levels.append(c.simulate().incident("l.in").power("RF"))
+    assert levels == pytest.approx([0.2337, -0.0237], abs=1e-3)
+
+
+def test_line_loss_against_frequency():
+    sqrt_f = Line(length_m=10, loss_db=1.2, loss_freq="100MHz")
+    assert sqrt_f.s21_db([25e6, 100e6, 400e6]) == pytest.approx([-0.6, -1.2, -2.4])
+    table = Line(delay_ns=1, loss_db=[["10MHz", 0.1], ["1GHz", 1]])
+    assert table.s21_db([1e6, 505e6, 2e9]) == pytest.approx([-0.1, -0.55, -1.0])     # held at the table's ends
+    for kw in (dict(loss_db=[["10MHz", 1]], loss_freq="1GHz"), dict(loss_db=-1), dict(loss_db=1, loss_freq=0),
+               dict(z0=0), dict(z0=75, vswr=1.5), dict(loss_db=[[1]])):
+        with pytest.raises(ValueError):
+            Line(delay_ns=1, **kw)
+    d = to_dict(_one_line(Line(delay_ns=1, z0=75, loss_db=[["10MHz", 0.1], ["1GHz", 1]])))
+    c2, _ = from_dict(d)
+    assert d["blocks"]["t"]["loss_db"] == [["10MHz", 0.1], ["1GHz", 1]]
+    assert c2.blocks["t"].z0 == 75 and c2.blocks["t"].matched_loss_db(505e6) == pytest.approx(0.55)
+
+
+def _one_line(line):
+    c = Circuit("one line")
+    c.add("s", Source(name="RF", freq=100e6, power=0))
+    c.add("t", line)
+    c.add("l", Load())
+    c.chain("s", "t", "l")
+    return c
+
+
+def test_viewer_edits_a_lines_impedance_and_loss():
+    from hetsim.viewer import ViewerModel, describe
+    m = ViewerModel.from_circuit(_one_line(Line(delay_ns=2.5)))
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(m.base)}["t"]
+    assert g["z0"]["unit"] == "Ω" and g["z0"]["optional"] and g["loss_freq"]["kind"] == "freq"
+    # a quarter wave of 75 ohms between 50 ohm ends sends 14.8 % back
+    out = m.simulate({"probe": "t.out", "solver": "tone", "params": {"t": {"z0": 75}}})
+    assert out["tone"][0]["p"] == pytest.approx(10 * math.log10(1 - (2 * 0.2 / 1.04) ** 2), abs=1e-3)

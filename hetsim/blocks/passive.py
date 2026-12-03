@@ -25,20 +25,29 @@ class Attenuator(TwoPort):
         return np.full(np.shape(f), -self.loss_db)
 
 
+Z_REF = 50.0     # the system impedance every block's S-parameters are measured in
+
+
 @register("line")
 class Line(TwoPort):
     """A length of line: delay, so that reflections and parallel paths interfere, and loss.
 
     delay_ns, or length_m with velocity_factor (fraction of c; default 0.66, solid PE coax)
-    loss_db   flat loss one way
+    loss_db   loss one way: flat, or at loss_freq, or a table [[freq, dB], ...]
+    loss_freq with a number for loss_db, the loss grows as the square root of frequency from there, as a
+              conductor's skin effect makes it (a coax datasheet's attenuation at one frequency)
+    z0        characteristic impedance in ohms. Default: the system's 50, a matched line. Any other value
+              makes the line a transformer: its ends reflect, and what a port sees depends on its length.
 
-    A circuit with a line uses the coherent solver, since a delay means nothing in power alone.
-    The line itself is matched: mismatches are the `vswr` of what it joins.
+    A circuit with a line uses the coherent solver, since a delay means nothing in power alone. Without
+    z0, the line itself is matched and mismatches are the `vswr` of what it joins, or its own `vswr`.
     """
     needs_coherent = True
 
-    def __init__(self, delay_ns=None, length_m=None, velocity_factor=0.66, loss_db=0.0, vswr=None):
-        super().__init__(delay_ns=delay_ns, length_m=length_m, velocity_factor=velocity_factor, loss_db=loss_db, vswr=vswr)
+    def __init__(self, delay_ns=None, length_m=None, velocity_factor=0.66, loss_db=0.0, loss_freq=None, z0=None,
+                 vswr=None):
+        super().__init__(delay_ns=delay_ns, length_m=length_m, velocity_factor=velocity_factor, loss_db=loss_db,
+                         loss_freq=loss_freq, z0=z0, vswr=vswr)
         if (delay_ns is None) == (length_m is None):
             raise ValueError("a line takes delay_ns, or length_m and velocity_factor")
         if delay_ns is not None:
@@ -50,15 +59,77 @@ class Line(TwoPort):
             self.delay = parse_db(length_m) / (vf * 299792458.0)
         if self.delay < 0:
             raise ValueError("a line can't have negative delay")
-        self.loss_db = parse_db(loss_db)
+        self.loss_table = None
+        if isinstance(loss_db, (list, tuple)):
+            try:
+                pts = sorted((parse_freq(f), parse_db(d)) for f, d in loss_db)
+            except (TypeError, ValueError):
+                raise ValueError(f"a loss table is a list of [freq, dB] pairs, not {loss_db!r}") from None
+            if not pts or loss_freq is not None:
+                raise ValueError("a loss table takes no loss_freq: its frequencies are in it")
+            self.loss_table = (np.array([f for f, _ in pts]), np.array([d for _, d in pts]))
+            self.loss_db = float(self.loss_table[1][0])
+        else:
+            self.loss_db = parse_db(loss_db)
+        if (self.loss_table is not None and (self.loss_table[1] < 0).any()) or self.loss_db < 0:
+            raise ValueError("a line can't have negative loss")
+        self.loss_freq = parse_freq(loss_freq) if loss_freq is not None else None
+        if self.loss_freq is not None and self.loss_freq <= 0:
+            raise ValueError("loss_freq must be above 0")
+        self.z0 = parse_db(z0) if z0 is not None else None
+        if self.z0 is not None:
+            if self.z0 <= 0:
+                raise ValueError("z0 must be above 0 ohms")
+            if vswr is not None:
+                raise ValueError("a line with z0 reflects by itself: give it z0 or vswr, not both")
+        # the ends reflect only when the line isn't the system's own impedance
+        self.gamma0 = 0.0 if self.z0 is None else (self.z0 - Z_REF) / (self.z0 + Z_REF)
+        if self.gamma0:
+            self.gamma2 = {"in": (None, 0.0), "out": (None, 0.0)}   # reflection() below gives the values
 
-    def s21_db(self, f):
-        return np.full(np.shape(f), -self.loss_db)
+    def matched_loss_db(self, f):
+        """Loss one way of the line between its own impedance, at f."""
+        f = np.asarray(f, dtype=float)
+        if self.loss_table is not None:
+            return np.interp(f, *self.loss_table)
+        if self.loss_freq is not None:
+            return self.loss_db * np.sqrt(np.abs(f) / self.loss_freq)
+        return np.full(np.shape(f), self.loss_db)
+
+    def _wave(self, f):
+        """e^-gamma*l: the matched line's transmission."""
+        f = np.asarray(f, dtype=float)
+        return 10 ** (-self.matched_loss_db(f) / 20) * np.exp(-2j * math.pi * f * self.delay)
 
     def s21_c(self, f):
-        return 10 ** (-self.loss_db / 20) * np.exp(-2j * math.pi * np.asarray(f, dtype=float) * self.delay)
+        t = self._wave(f)
+        g = self.gamma0
+        return t if not g else (1 - g * g) * t / (1 - g * g * t * t)
 
     s12_c = s21_c
+
+    def s21_db(self, f):
+        with np.errstate(divide="ignore"):
+            return 20 * np.log10(np.abs(self.s21_c(f)))
+
+    def reflection_c(self, port, f):
+        """S11 (= S22) of the line between the system's impedance: the two ends' reflections, the far one
+        coming back through the line twice."""
+        t2 = self._wave(f) ** 2
+        g = self.gamma0
+        return g * (1 - t2) / (1 - g * g * t2)
+
+    def gamma_c(self, port, f):
+        if not self.gamma0:
+            return super().gamma_c(port, f)
+        g = np.atleast_1d(self.reflection_c(port, f))
+        return g if np.ndim(f) else complex(g[0])
+
+    def reflection(self, port, f):
+        if not self.gamma0:
+            return super().reflection(port, f)
+        g = np.abs(np.atleast_1d(self.reflection_c(port, f))) ** 2
+        return g if np.ndim(f) else float(g[0])
 
 
 _FAMILIES = {"butter": "butter", "butterworth": "butter", "cheby1": "cheby1", "chebyshev": "cheby1",

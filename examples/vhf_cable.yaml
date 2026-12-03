@@ -4,6 +4,8 @@
 #   python -m hetsim match examples/vhf_cable.yaml --port coax.in --range 88MHz:108MHz --points 41
 #   python -m hetsim run examples/vhf_cable.yaml -p iff.out --band 10MHz:12MHz
 #   python -m hetsim run examples/vhf_cable.yaml -p iff.out --band 10MHz:12MHz --solver td
+# For 75 ohm TV coax instead, swap `vswr: 1.2` on coax for `z0: 75`, and `loss_freq: 100MHz` makes its
+# loss rise with frequency as a real cable's does.
 name: VHF on a cable
 blocks:
   ant: {type: source, vswr: 2.5, tones: [{name: RF, band: [88MHz, 108MHz], mode: sweep, points: 41, freq: 100MHz, power: -60}]}

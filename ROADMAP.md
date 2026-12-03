@@ -7,16 +7,16 @@ What hetsim doesn't do yet, and what comes next. Each entry says what happens to
 In priority order:
 
 1. **Find the slow time-domain case.** Phase noise filling the band, with reflections, takes 24 s against 0.44 s without reflections on a 1.25M-point record, over 18 rounds. A sparse factorisation only took it from 30 s to 24 s, so the time goes elsewhere. Repeated FFTs are a guess, and it needs profiling.
-2. **Line impedance.** A `line` is matched, with mismatch only from the `vswr` of what it joins, at zero phase there. A real Z0 would make a line transform impedance, and frequency-dependent loss would make long cables realistic.
-3. **Choices for reactive filters.** Add a setting for series-first or shunt-first ladders, which have opposite reflection signs, and make the 0.1 dB best stopband return loss a parameter.
-4. **Reflection settings in the viewers.** `vswr: reactive`, `vswr: file` and `settings: coherent` can only be changed in the netlist.
+2. **Choices for reactive filters.** Add a setting for series-first or shunt-first ladders, which have opposite reflection signs, and make the 0.1 dB best stopband return loss a parameter.
+3. **Reflection settings in the viewers.** `vswr: reactive`, `vswr: file` and `settings: coherent` can only be changed in the netlist.
 
 ## Limitations
 
 ### Reflections and phase
 
 - **Mixer spur phases.** LO harmonics take the signs of an ideal switching waveform, which keeps conversion passive, but a real mixer's harmonics have phases of their own, and products of more than one RF tone (n above 1) have none: interference between spurs is only indicative. A mixer port's reflection is flat, with the IF port's opposite the RF port's.
-- **`vswr` numbers and tables have no phase.** A port reflects at zero phase, which is the worst case between zero-length neighbours. Only `sparam` with `vswr: file` and reactive filters have real phase.
+- **`vswr` numbers and tables have no phase.** A port reflects at zero phase, which is the worst case between zero-length neighbours. Only `sparam` with `vswr: file`, reactive filters and a `line` with `z0` have real phase.
+- **Lines.** A `line` has loss and a real `z0`, but no dispersion beyond what its loss implies, no Z0 that changes with frequency, and no coupling or radiation.
 - **Reactive filter phase is one realisation.** It assumes a series-first ladder, and Bessel filters take the minimum-phase choice. The magnitude doesn't depend on this.
 - **Reactive filter orders.** Above about order 12 for elliptic and 16 for the others, the polynomials lose too much precision. These orders give an error.
 - **`ideal_filter` can't be reactive.** A brick wall has no phase to derive. `splitter`, `attenuator` and other blocks take only a plain `vswr`.

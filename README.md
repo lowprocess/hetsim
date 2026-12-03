@@ -64,7 +64,7 @@ antenna, and how a second LO's leakage comes back through the first IF. A port's
 | `mixer` | ports `rf`, `lo`, `if`. Ideal multiplier by default (LO ± RF, nothing else). Optional: conversion loss, LO→RF, LO→IF, RF→IF and RF→LO isolation, IIP3, IIP2, m×n spur table, nominal LO drive (warns if off), `max_order` (depth: only m×n spurs with m + n ≤ it; 2 = the 1×1 product only). Reciprocal, so it also up-converts. |
 | `amplifier` | gain, OIP3/IIP3, OIP2/IIP2 (two-tone IM, HD2, HD3), output P1dB (Rapp compression from total power), reverse isolation, noise figure (`nf_db`) |
 | `filter` | Butterworth, Chebyshev I/II, elliptic or Bessel LP/HP/BP/BS. Insertion loss and a finite ultimate rejection (`max_rejection_db`, e.g. ~80 dB for a crystal filter). `vswr: reactive` reflects what it rejects (see Reactive filters) |
-| `line` | Delay and flat loss: `delay_ns`, or `length_m` with `velocity_factor`. Uses the coherent solver (see Phase and electrical length) |
+| `line` | Delay and loss: `delay_ns`, or `length_m` with `velocity_factor`; `loss_db` flat, rising as √f from `loss_freq`, or a table; `z0` its own impedance. Uses the coherent solver (see Phase and electrical length) |
 | `iq_mixer` | ports `rf`, `lo`, `if`. A quadrature pair and its 90° combination as one block: an image-reject mixer, or the analogue half of a low-IF or zero-IF receiver. Everything a `mixer` has, plus `sideband`, `gain_imbalance_db`, `phase_imbalance_deg` |
 | `adc` | `sample_rate`, `bits`, `full_scale_dbm`, optional `snr_db`, `hd2_dbc`, `hd3_dbc`, `analog_bw`. Aliases carry the sampling frequency's symbol, e.g. `RF - adc_FS` |
 | `sparam` | Touchstone `.s2p` (\|S21\|, \|S12\|; `vswr: file` adds S11 and S22), e.g. a filter out of openEMS, mom25d or Qucs |
@@ -248,6 +248,24 @@ it on without a line.
 ```
 python -m hetsim match examples/vhf_cable.yaml --port coax.in --range 88MHz:108MHz --points 41
 ```
+
+**Its impedance and loss.** Without `z0` a line is matched to the system's 50 Ω, and mismatch comes from the
+`vswr` of what it joins, or its own `vswr`. With `z0` it is a length of that impedance, so its ends reflect
+and it transforms what is behind it: a quarter wave of 75 Ω turns a 100 Ω load into 56.25 Ω, and a half
+wave isn't there at all. The S-parameters are the textbook ones for a lossy line between 50 Ω ends. A line
+takes `z0` or `vswr`, not both.
+
+Its loss is the loss one way when matched, in one of three forms:
+
+```yaml
+coax: {type: line, length_m: 10, loss_db: 1.2}                          # flat
+coax: {type: line, length_m: 10, loss_db: 1.2, loss_freq: 100MHz}       # 1.2 dB at 100 MHz, as sqrt(f)
+coax: {type: line, length_m: 10, loss_db: [[10MHz, 0.4], [100MHz, 1.2], [1GHz, 4.1]]}   # a datasheet's
+```
+
+The square root is a conductor's skin effect, which dominates coax at VHF; a table can add the dielectric's
+loss, which rises as f, and is held at its end values outside its range. The line's own noise follows from
+its loss as for every passive block.
 
 **Why strong reflections cost nothing.** Iterating around a loop gets slower as reflections near
 total, so both solvers now solve the linear network directly, one matrix per tone or FFT bin. Facing
@@ -1176,8 +1194,8 @@ Each netlist's header lists the commands to run on it.
 
 The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 
-- A mixer with reactive filters on both ports needs a pad (see Reactive filters).
-- A `line` is matched, and its loss is flat.
+- Mixer LO harmonics have the signs of an ideal switching waveform, not a real mixer's own phases (see Reactive filters).
+- A `line` has a real `z0` but no dispersion beyond its loss, and no coupling to anything else.
 - Noise figure adds noise in power, and neither tone solver draws noise on a spectrum.
 - The coherent tone solver doesn't sum different products on one frequency. The time-domain solver does.
 - A phase-locked loop's lock transient is an averaged phase-domain model, without the ripple inside a reference cycle.

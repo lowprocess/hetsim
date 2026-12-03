@@ -25,7 +25,7 @@ from ..circuit import Settings
 from ..netlist import from_dict, to_dict
 from ..units import fmt_freq, parse_db, parse_freq, parse_si
 
-FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco"}
+FREQ_KEYS = {"fc", "f0", "bw", "f1", "f2", "fmin", "fmax", "sample_rate", "analog_bw", "kvco", "loss_freq"}
 CHOICES = {
     "response": ["lowpass", "highpass", "bandpass", "bandstop"],
     "family": ["butter", "cheby1", "cheby2", "ellip", "bessel"],
@@ -43,7 +43,7 @@ INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus"
 UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "", "v0": "V", "icp_ma": "mA",
          "kd": "V/rad", "leakage_na": "nA", "noise_floor_dbc_hz": "dBc/Hz", "pole_ratio": "", "duty": "",
          "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps", "headroom_v": "V",
-         "floor_dbc_hz": "dBc/Hz"}
+         "floor_dbc_hz": "dBc/Hz", "z0": "Ω"}
 
 # what File > New starts from: the smallest circuit the model accepts, to build on
 NEW_CIRCUIT = """\
@@ -77,7 +77,7 @@ RANGES = {
     "max_order": (2, 20, 1, 4),
     "nf_db": (0, 30, 0.1, 3), "vswr": (1, 10, 0.05, 1.5),
     "gain_imbalance_db": (-3, 3, 0.05, 0.5), "phase_imbalance_deg": (-20, 20, 0.1, 2),
-    "delay_ns": (0, 1000, 0.1, 5), "length_m": (0, 300, 0.01, 1), "velocity_factor": (0.1, 1, 0.01, 0.66),
+    "z0": (1, 300, 1, 75), "delay_ns": (0, 1000, 0.1, 5), "length_m": (0, 300, 0.01, 1), "velocity_factor": (0.1, 1, 0.01, 0.66),
     "bits": (4, 24, 1, 14), "full_scale_dbm": (-20, 30, 0.5, 10), "snr_db": (20, 120, 0.5, 70),
     "hd2_dbc": (-120, -30, 1, -80), "hd3_dbc": (-120, -30, 1, -80),
     "power_dbm": (-60, 30, 0.5, 0), "v0": (0, 10, 0.05, 0), "icp_ma": (0.01, 10, 0.01, 1), "kd": (0.01, 5, 0.01, 0.5),
@@ -480,6 +480,8 @@ def describe(d: dict) -> list[dict]:
                         v = parse_freq(spec["f0"]) * (0.9 if pname == "fmin" else 1.1)
                     elif kind == "loop_filter":
                         v = 10e3
+                    elif kind == "line":   # where a coax datasheet gives its attenuation
+                        v = 100e6
                 entry.update(kind="freq", value=v, scale="log", min=v / 10, max=v * 10, snap=False)
                 if kind == "filter":
                     # show the description the filter actually uses; hide the rest

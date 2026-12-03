@@ -27,7 +27,7 @@ Everything here imports from `hetsim`. The docstrings have the details.
 | `SParamFilter` | `sparam` | A Touchstone `.s2p` file |
 | `IQMixer` | `iq_mixer` | Quadrature pair and combination: sideband, gain and phase imbalance, and all a `Mixer` has |
 | `ADC` | `adc` | Aliasing, clipping, quantisation, noise floor, harmonics |
-| `Line` | `line` | Delay and loss; switches on the coherent solver |
+| `Line` | `line` | Delay, loss (flat, √f from `loss_freq`, or a table) and `z0`; switches on the coherent solver. `reflection_c(port, f)` is its S11, `matched_loss_db(f)` its loss |
 | `Attenuator` | `attenuator` | Flat loss |
 | `Splitter` | `splitter` | 2-way splitter or combiner |
 | `Load` | `load` | Termination |
