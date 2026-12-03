@@ -6,9 +6,8 @@ What hetsim doesn't do yet, and what comes next. Each entry says what happens to
 
 In priority order:
 
-1. **Find the slow time-domain case.** Phase noise filling the band, with reflections, takes 24 s against 0.44 s without reflections on a 1.25M-point record, over 18 rounds. A sparse factorisation only took it from 30 s to 24 s, so the time goes elsewhere. Repeated FFTs are a guess, and it needs profiling.
-2. **Choices for reactive filters.** Add a setting for series-first or shunt-first ladders, which have opposite reflection signs, and make the 0.1 dB best stopband return loss a parameter.
-3. **Reflection settings in the viewers.** `vswr: reactive`, `vswr: file` and `settings: coherent` can only be changed in the netlist.
+1. **Choices for reactive filters.** Add a setting for series-first or shunt-first ladders, which have opposite reflection signs, and make the 0.1 dB best stopband return loss a parameter.
+2. **Reflection settings in the viewers.** `vswr: reactive`, `vswr: file` and `settings: coherent` can only be changed in the netlist.
 
 ## Limitations
 

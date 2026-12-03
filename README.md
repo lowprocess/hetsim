@@ -287,8 +287,11 @@ final levels, so it keeps products that are below the floor mid-chain and then a
 list more tones.
 
 **Costs.** A coherent solve took 1–3× a power solve on the receiver examples. In the time-domain solver,
-reflections cost about 50–100 ms on the same examples, but phase noise filling the band makes them
-expensive: 24 s against 0.44 s without reflections, on a 1.25M-point record. Noise figure stays
+reflections cost about 50–100 ms on the same examples. Phase noise filling the band makes every bin need its
+own network solve: the VHF receiver with LO phase noise and mismatched LNA and mixer ports, on a 1.5M-point
+record, takes 8.4 s against 1.9 s without reflections. Each bin's network is a small sparse matrix with the
+same pattern in every bin, so it is factorised once and each elimination step runs across all the bins at
+once; a general sparse LU of the whole took 28 s. Most of what is left is FFTs. Noise figure stays
 power-based, so correlated noise across reflections is approximate, and `port_match` is what shows the
 standing wave. A band sweep has to step finer than the ripple, whose period is 1 / (2 × delay): about
 10 MHz for 10 m of coax.

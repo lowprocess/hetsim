@@ -25,10 +25,11 @@ BATCH_TONES = 2000     # tones per batch of matrices: bounds the memory used
 RUNAWAY_DBM = 100.0    # no real wave gets here: the solve is growing without end, and would overflow
 
 
-def _network(circuit, ops, freqs, index):
-    """A(f) for each of freqs: an array (tones, ports, ports)."""
+def _network(circuit, ops, freqs, index, bins_last=False):
+    """A(f) for each of freqs: an array (tones, ports, ports), or (ports, ports, tones) with bins_last, where
+    each entry is one contiguous vector over the tones."""
     p_all = len(index)
-    a = np.zeros((len(freqs), p_all, p_all), complex)
+    a = np.zeros((p_all, p_all, len(freqs)) if bins_last else (len(freqs), p_all, p_all), complex)
     for (name, port), i in index.items():
         b = circuit.blocks[name]
         paths = list(b.linear_c(port, freqs, ops[name]))
@@ -37,7 +38,10 @@ def _network(circuit, ops, freqs, index):
         for q, g in paths:
             peer = circuit.wires.get((name, q))
             if peer is not None:
-                a[:, i, index[peer]] += g
+                if bins_last:
+                    a[i, index[peer]] += g
+                else:
+                    a[:, i, index[peer]] += g
     return a
 
 

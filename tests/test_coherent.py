@@ -740,3 +740,23 @@ def test_viewer_edits_a_lines_impedance_and_loss():
     # a quarter wave of 75 ohms between 50 ohm ends sends 14.8 % back
     out = m.simulate({"probe": "t.out", "solver": "tone", "params": {"t": {"z0": 75}}})
     assert out["tone"][0]["p"] == pytest.approx(10 * math.log10(1 - (2 * 0.2 / 1.04) ** 2), abs=1e-3)
+
+
+def test_pattern_lu_solves_every_bin_as_a_dense_solve_would():
+    from hetsim.td.solver import _PatternLU, _SparseLU
+    rng = np.random.default_rng(3)
+    size, n = 9, 500
+    pat = rng.random((size, size)) < 0.25
+    a = (rng.standard_normal((size, size, n)) + 1j * rng.standard_normal((size, size, n))) * 0.3 * pat[..., None]
+    a[np.arange(size), np.arange(size)] = 0
+    m = np.eye(size)[..., None] - a
+    b = rng.standard_normal((size, n)) + 1j * rng.standard_normal((size, n))
+    want = np.linalg.solve(m.transpose(2, 0, 1), b.T[..., None])[..., 0].T
+    assert np.allclose(_PatternLU(m.copy()).solve(b), want, atol=1e-10)
+    assert np.allclose(_SparseLU(m.copy()).solve(b), want, atol=1e-10)
+    # a zero pivot whichever port goes first (two ports that only swap) needs the pivoting LU
+    swap = np.zeros((2, 2, 3), complex)
+    swap[0, 1] = swap[1, 0] = 1
+    with pytest.raises(np.linalg.LinAlgError):
+        _PatternLU(swap.copy())
+    assert np.allclose(_SparseLU(swap).solve(np.array([[1, 2, 3], [4, 5, 6]], complex)), [[4, 5, 6], [1, 2, 3]])

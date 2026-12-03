@@ -32,7 +32,7 @@ from functools import reduce
 
 import numpy as np
 from scipy import fft as sfft
-from scipy.sparse import csc_matrix, identity
+from scipy.sparse import csc_matrix
 from scipy.sparse.linalg import splu
 
 from ..circuit import Circuit, Settings
@@ -161,28 +161,80 @@ RUNAWAY_VOLTS = 1e3        # RMS: no real wave gets here (over 70 dBm)
 RUNAWAY = "waves kept growing, so the solve stopped and these levels mean nothing: products gain on each pass. "
 
 
-def _factorise(circuit, ops, f, index, chunk=20000):
-    """Sparse LUs of I - A(f), one per chunk of bins, and the largest loop gain seen. A bin's block is mostly
-    empty, about two entries per port along a chain, which beats a dense solve per bin. Bins don't
-    couple, so chunks keep the matrices within what the factorisation can handle."""
-    from ..coherent import BATCH_TONES, _loop_gain, _network
+class _PatternLU:
+    """LU of I - A for a run of bins. Bins don't couple, and every bin's matrix has the same few entries, about
+    two per port along a chain, so the elimination is worked out once on that pattern and each of its steps is
+    one vector operation across all the bins. A general sparse LU of the block-diagonal whole spent most of
+    its time on bookkeeping. Entries are laid out (row, column, bin), so each is one contiguous vector, and
+    the elimination works in place, in the ports' own numbering."""
+
+    TINY = 1e-12     # a pivot this small has no steady state near it: leave the bins to a pivoting LU
+
+    def __init__(self, m: np.ndarray):
+        """m: I - A, shaped (ports, ports, bins). It is overwritten with the factors."""
+        size = m.shape[0]
+        pat = (m != 0).any(axis=2) | np.eye(size, dtype=bool)
+        # pivot in order of Markowitz count, so little fill appears; a chain eliminates from its ends with none
+        left = set(range(size))
+        self.steps = []
+        while left:
+            k = min(left, key=lambda i: ((sum(pat[i, j] for j in left) - 1) * (sum(pat[j, i] for j in left) - 1), i))
+            left.discard(k)
+            piv = m[k, k]
+            if np.abs(piv).min() < self.TINY:
+                raise np.linalg.LinAlgError("a pivot is next to zero")
+            rows = [i for i in sorted(left) if pat[i, k]]
+            cols = [j for j in sorted(left) if pat[k, j]]
+            for i in rows:
+                m[i, k] /= piv
+                for j in cols:
+                    m[i, j] -= m[i, k] * m[k, j]
+                pat[i, cols] = True
+            self.steps.append((k, rows, cols))
+        self.m = m
+
+    def solve(self, b: np.ndarray) -> np.ndarray:
+        """x with (I - A) x = b, both shaped (ports, bins)."""
+        y, m = b.copy(), self.m
+        for k, rows, _ in self.steps:
+            for i in rows:
+                y[i] -= m[i, k] * y[k]
+        for k, _, cols in reversed(self.steps):
+            for j in cols:
+                y[k] -= m[k, j] * y[j]
+            y[k] /= m[k, k]
+        return y
+
+
+class _SparseLU:
+    """A pivoting sparse LU of the same bins, for where _PatternLU meets a pivot next to zero."""
+
+    def __init__(self, m: np.ndarray):
+        size, _, n = m.shape
+        i, j, k = np.nonzero(m)
+        at = k * size
+        self.lu = splu(csc_matrix((m[i, j, k], (at + i, at + j)), shape=(n * size, n * size), dtype=complex))
+
+    def solve(self, b: np.ndarray) -> np.ndarray:
+        return self.lu.solve(np.ascontiguousarray(b.T).ravel()).reshape(b.shape[::-1]).T
+
+
+def _factorise(circuit, ops, f, index, chunk=50000):
+    """LUs of I - A(f), one per chunk of the bins f, and the largest loop gain seen."""
+    from ..coherent import _loop_gain, _network
     size = len(index)
     lus, loop = [], 0.0
     for first in range(0, len(f), chunk):
         part = f[first:first + chunk]
-        rows, cols, vals = [], [], []
-        for start in range(0, len(part), BATCH_TONES):
-            a = _network(circuit, ops, part[start:start + BATCH_TONES], index)
-            loop = max(loop, _loop_gain(a))
-            k, i, j = np.nonzero(a)
-            at = (k + start) * size
-            rows.append(at + i)
-            cols.append(at + j)
-            vals.append(a[k, i, j])
-        n = len(part) * size
-        m = identity(n, format="csc", dtype=complex) - csc_matrix(
-            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n), dtype=complex)
-        lus.append((first, first + len(part), splu(m)))
+        m = _network(circuit, ops, part, index, bins_last=True)
+        loop = max(loop, _loop_gain(m[:, :, ::max(1, len(part) // 128)].transpose(2, 0, 1)))
+        np.negative(m, out=m)
+        m[np.arange(size), np.arange(size)] += 1
+        try:
+            lu = _PatternLU(m)
+        except np.linalg.LinAlgError:
+            lu = _SparseLU(m)
+        lus.append((first, first + len(part), lu))
     return lus, loop
 
 
@@ -203,7 +255,7 @@ def _solve_reflecting(circuit, plan, tds, models, ctxs, all_ports, zero):
     outgoing = {p: zero for p in all_ports}
     active = [n for n, b in circuit.blocks.items() if not b.td_linear]
     converged, loop = False, 0.0
-    lu, lu_bins = None, None
+    lus, covered = [], np.zeros(n_bins, bool)
     it = 0
     for it in range(1, tds.max_iter + 1):
         s = {}
@@ -227,21 +279,24 @@ def _solve_reflecting(circuit, plan, tds, models, ctxs, all_ports, zero):
             power += np.abs(y) ** 2
         top = power.max() if len(power) else 0.0
         bins = np.nonzero(power > 1e-34 * top)[0] if top > 0 else np.zeros(0, int)
-        x = np.zeros((n_bins, len(rf)), complex)
+        x = np.zeros((len(rf), n_bins), complex)
         if len(bins):
-            # the network doesn't change between rounds, so factorise once, for as many bins as have held anything
-            if lu is None or len(np.setdiff1d(bins, lu_bins, assume_unique=True)):
-                lu_bins = bins if lu is None else np.union1d(lu_bins, bins)
-                lu, loop = _factorise(circuit, ops, f[lu_bins], index)
-            src = np.zeros((len(lu_bins), len(rf)), complex)
+            # the network doesn't change between rounds: factorise each bin once, the first time it holds anything
+            new = bins[~covered[bins]]
+            if len(new):
+                more, gain = _factorise(circuit, ops, f[new], index)
+                lus += [(new[first:last], lu) for first, last, lu in more]
+                loop = max(loop, gain)
+                covered[new] = True
+            src = np.zeros((len(rf), n_bins), complex)
             for key, y in s.items():
-                src[:, index[key]] = y[lu_bins]
-            for first, last, part in lu:
-                x[lu_bins[first:last]] = part.solve(src[first:last].ravel()).reshape(last - first, len(rf))
+                src[index[key]] = y
+            for idx, lu in lus:
+                x[:, idx] = lu.solve(src[:, idx])
         outgoing = {p: zero for p in all_ports}
         for key, i in index.items():
-            if np.any(x[:, i]):
-                outgoing[key] = sfft.irfft(x[:, i], plan.n)
+            if np.any(x[i]):
+                outgoing[key] = sfft.irfft(x[i], plan.n)
         new_inc = {p: (outgoing[circuit.wires[p]] if p in circuit.wires else zero) for p in all_ports}
         # relative to each wave, but a wave below the largest's rounding error never settles: it is only that error
         norms = {p: np.linalg.norm(new_inc[p]) for p in all_ports}
