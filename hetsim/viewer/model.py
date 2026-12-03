@@ -816,6 +816,8 @@ class ViewerModel:
                 new["wires"] = [[ren(a), ren(b)] for a, b in new["wires"]]
             if new.get("layout") and was in new["layout"]:
                 new["layout"] = {(now if k == was else k): v for k, v in new["layout"].items()}
+            if new.get("correlations"):
+                new["correlations"] = [[ren(a), ren(b), r] for a, b, r in new["correlations"]]
             renames = {was: now}
         elif kind == "set":        # parameters of one block: an analysis's result applied to the netlist
             name = op.get("block")
@@ -855,6 +857,11 @@ class ViewerModel:
                     del blocks[name]
                     if new.get("layout"):
                         new["layout"].pop(name, None)
+                    if new.get("correlations"):     # what correlated with the block goes with it
+                        new["correlations"] = [x for x in new["correlations"]
+                                               if not any(str(p).split(".")[0] == name for p in x[:2])]
+                        if not new["correlations"]:
+                            del new["correlations"]
                 elif kind == "connect":
                     pa, pb = c.port(op["a"]), c.port(op["b"])
                     if pa[0] == pb[0]:

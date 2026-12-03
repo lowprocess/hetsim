@@ -429,7 +429,8 @@ NF           2.89     2.90   0.12     2.56     2.73     3.12     3.28  lna.nf_db
 ```
 
 - **Distribution:** with `--dist normal` (the default), the amount is 3σ and draws stop there, so
-  no run leaves the tolerance. `--dist uniform` is flat across it. Parameters are independent.
+  no run leaves the tolerance. `--dist uniform` is flat across it. Parameters are independent unless
+  correlated (below).
 - **Yield** comes with a 95% interval, which shows when you need more `--runs`. A run with no
   answer, such as a filter drawn away from the signal, counts as a failure.
 - **Drivers** are the squared correlation of each parameter with the figure. They are rough where a
@@ -437,7 +438,33 @@ NF           2.89     2.90   0.12     2.56     2.73     3.12     3.28  lna.nf_db
 - **Repeatable:** the same `--seed` gives the same draws, whatever the number of `--workers`.
 - `--tol lna.gain_db=1.5` adds or overrides a tolerance without editing the netlist.
 
-`monte_carlo()` is the same from Python.
+**Correlated tolerances.** Parameters that move together on a real part, a lot or with temperature
+can be correlated, at the top of the netlist or with `--corr`:
+
+```yaml
+correlations:
+  - [lna.gain_db, lna.nf_db, -0.6]       # a hot LNA has less gain and more noise
+  - [lna.gain_db, ifamp.gain_db, 0.8]    # the same process, the same lot
+```
+
+```
+$ python -m hetsim tolerance examples/vhf_noise_match.yaml --tone RF --bw 200kHz --spec 'nf_db<=3.2' \
+      --spec 'sfdr_db>=75.5' --corr lna.gain_db,lna.nf_db=-0.6
+500 runs, 7 tolerances, 1 correlation, normal, seed 1
+figure    nominal     mean    std      min       5%      95%      max  driven by
+NF           2.89     2.89   0.14     2.49     2.67     3.13     3.41  lna.nf_db 78%, lna.gain_db 73%
+...
+correlated, as asked and as drawn (drivers that move together share their influence, so their shares can add to more than 100%):
+  lna.gain_db with lna.nf_db: -0.60, -0.60
+```
+
+Low gain now comes with high NF, so the NF spreads wider and the yield against NF falls from 99.4 % to
+97.8 %. The draws go through a Gaussian copula: correlated normal draws, cut off at 3σ, or mapped to flat
+ones for `--dist uniform` with the coefficient corrected so the flat draws keep the one asked for. A set of
+coefficients no real parts could have (A like B, B like C, A opposite C) is refused. The table shows each
+correlation as drawn. Renaming or deleting a block in the viewers updates the list.
+
+`monte_carlo()` is the same from Python, with `correlations=[("lna.gain_db", "lna.nf_db", -0.6)]`.
 
 ## Phase-locked loops and frequency generation
 

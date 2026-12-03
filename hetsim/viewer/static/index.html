@@ -2093,7 +2093,7 @@ async function anOpen() {
   fillSelect($("anvary"), o.vary.map((v) => v.path));
   fillSelect($("anvco"), o.vcos || []);
   anVaryRange();
-  $("antols").textContent = `${Object.keys(o.tolerances).length} in the netlist;`;
+  $("antols").textContent = `${Object.keys(o.tolerances).length}${o.correlations ? `, ${o.correlations} correlation${o.correlations > 1 ? "s" : ""}` : ""} in the netlist;`;
   $("andlg").showModal();
   anShow();
 }

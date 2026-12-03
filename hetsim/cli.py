@@ -103,6 +103,8 @@ def main(argv=None):
                    help="normal: the tolerance is 3 sigma, cut off there; uniform: flat across it")
     t.add_argument("--tol", action="append", default=[], metavar="BLOCK.PARAM=AMOUNT",
                    help="add or override a tolerance, e.g. lna.gain_db=1.5 (repeatable)")
+    t.add_argument("--corr", action="append", default=[], metavar="A,B=RHO",
+                   help="correlate two toleranced parameters, e.g. lna.gain_db,lna.nf_db=-0.6 (repeatable)")
     t.add_argument("--spec", action="append", default=[], metavar="FIGURE<=VALUE",
                    help="a limit for the yield, e.g. nf_db<=4 or sfdr_db>=80 (repeatable)")
     t.add_argument("--source")
@@ -280,7 +282,8 @@ def _tolerance(a):
                 raise ValueError(f"--tol {item!r}: write block.parameter=amount")
             tols[k] = v
         c, st = load(a.netlist)
-        mc = monte_carlo(c, a.runs, tols or None, a.spec, a.dist, a.seed, st, workers=a.workers, source=a.source,
+        mc = monte_carlo(c, a.runs, tols or None, a.spec, a.dist, a.seed, st, workers=a.workers, correlations=a.corr,
+                         source=a.source,
                          tone=a.tone, port=a.port, bw=a.bw, offset=a.offset, product=a.product)
     except (ValueError, KeyError) as e:
         print(f"hetsim tolerance: {e.args[0] if e.args else e}", file=sys.stderr)

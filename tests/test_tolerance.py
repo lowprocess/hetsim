@@ -140,3 +140,85 @@ def test_analysis_charts_are_cumulative():
     c = next(x for x in r["charts"] if x["id"] == "nf_db")
     assert c["x"] == sorted(c["x"]) and c["series"][0]["y"][-1] == 100 and "yield 100" in r["text"]
     assert "figure<=value" in analyse(m, {"kind": "tolerance", "runs": 5, "tone": "RF", "specs": ["x"]})["error"]
+
+
+# ---------------------------------------------------------------- correlated tolerances
+def two_amps(**corr):
+    c = Circuit("two")
+    c.add("ant", Source(freq="100MHz", power=-90, name="RF"))
+    c.add("a1", Amplifier(gain_db=10, nf_db=3))
+    c.add("a2", Amplifier(gain_db=10, nf_db=3))
+    c.chain("ant", "a1", "a2")
+    for b in ("a1", "a2"):
+        c.blocks[b].tolerance = {"gain_db": 3}
+    return c
+
+
+@pytest.mark.parametrize("rho, std", [(1.0, 2.0), (0.0, math.sqrt(2)), (-1.0, 0.0), (0.5, math.sqrt(3))])
+def test_correlated_gains_add_as_they_should(rho, std):
+    mc = monte_carlo(two_amps(), 4000, correlations=[("a1.gain_db", "a2.gain_db", rho)])
+    assert mc.results["gain_db"].std() == pytest.approx(std, abs=0.06)
+    assert mc.drawn_correlation("a1.gain_db", "a2.gain_db") == pytest.approx(rho, abs=0.03)
+
+
+def test_uniform_draws_keep_the_asked_correlation_and_stay_flat():
+    mc = monte_carlo(two_amps(), 6000, dist="uniform", correlations={"a1.gain_db,a2.gain_db": 0.5})
+    assert mc.drawn_correlation("a1.gain_db", "a2.gain_db") == pytest.approx(0.5, abs=0.03)
+    g = mc.draws[:, 0]
+    assert g.min() >= 7 and g.max() <= 13 and g.std() == pytest.approx(3 / math.sqrt(3), abs=0.03)
+    assert np.histogram(g, 6, (7, 13))[0].min() > 0.85 * len(g) / 6        # still flat
+
+
+def test_correlations_in_the_netlist(tmp_path):
+    d = to_dict(two_amps())
+    d["correlations"] = [["a1.gain_db", "a2.gain_db", 0.9]]
+    c, st = from_dict(d)
+    assert to_dict(c, st)["correlations"] == [["a1.gain_db", "a2.gain_db", 0.9]]
+    mc = monte_carlo(c, 500)
+    assert mc.correlations == [("a1.gain_db", "a2.gain_db", 0.9)] and "1 correlation" in mc.table()
+    assert "a1.gain_db with a2.gain_db: +0.90" in mc.table()
+    assert mc.to_dict()["correlations"][0]["asked"] == 0.9
+    again = monte_carlo(c, 500, correlations=["a1.gain_db,a2.gain_db=0"])     # given again: the new one
+    assert abs(again.drawn_correlation("a1.gain_db", "a2.gain_db")) < 0.1
+    with pytest.raises(ValueError, match="list of"):
+        from_dict({**d, "correlations": {"a": 1}})
+
+
+@pytest.mark.parametrize("corr, match", [
+    ([("a1.gain_db", "a2.nf_db", 0.5)], "has no tolerance"),
+    ([("a1.gain_db", "a2.gain_db", 1.5)], "between -1 and 1"),
+    ([("a1.gain_db", "a1.gain_db", 0.5)], "with itself"),
+    (["a1.gain_db=0.5"], "two parameters and a coefficient"),
+])
+def test_bad_correlations(corr, match):
+    with pytest.raises(ValueError, match=match):
+        monte_carlo(two_amps(), 10, correlations=corr)
+
+
+def test_contradictory_correlations_are_refused():
+    c = two_amps()
+    c.blocks["a1"].tolerance["nf_db"] = 0.5
+    with pytest.raises(ValueError, match="contradict"):
+        monte_carlo(c, 10, correlations=[("a1.gain_db", "a2.gain_db", 0.95), ("a2.gain_db", "a1.nf_db", 0.95),
+                                         ("a1.gain_db", "a1.nf_db", -0.95)])
+
+
+def test_cli_corr(capsys):
+    assert main(["tolerance", str(EX), "--tone", "RF", "--bw", "200kHz", "--runs", "200",
+                 "--corr", "lna.gain_db,lna.nf_db=-0.6"]) == 0
+    out = capsys.readouterr().out
+    assert "1 correlation" in out and "lna.gain_db with lna.nf_db: -0.60" in out
+
+
+def test_viewer_keeps_correlations_through_renames_and_deletes(tmp_path):
+    from hetsim.viewer import ViewerModel
+    from hetsim.viewer.model import parse_text
+    f = tmp_path / "c.yaml"
+    f.write_text(EX.read_text() + "correlations:\n  - [lna.gain_db, lna.nf_db, -0.6]\n  - [lna.gain_db, ifamp.gain_db, 0.8]\n")
+    m = ViewerModel.from_file(f)
+    m.edit({"op": "rename", "block": "lna", "to": "amp"})
+    assert parse_text(m.text)["correlations"] == [["amp.gain_db", "amp.nf_db", -0.6], ["amp.gain_db", "ifamp.gain_db", 0.8]]
+    m.edit({"op": "delete", "block": "ifamp"})
+    assert parse_text(m.text)["correlations"] == [["amp.gain_db", "amp.nf_db", -0.6]]
+    m.edit({"op": "delete", "block": "amp"})
+    assert "correlations" not in parse_text(m.text)

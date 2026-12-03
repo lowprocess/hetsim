@@ -8,6 +8,16 @@ Tolerances live on the blocks in a netlist, like limits, and the solvers ignore 
 Each amount is +/- about the nominal. With dist 'normal' it is 3 sigma, cut off there, so no run
 goes outside the tolerance; with 'uniform' every value within it is equally likely. Every run gets
 its own draw, and the seed makes a set of runs repeatable whatever the number of workers.
+
+Parameters that move together on a real part, a lot or with temperature are correlated, at the top of
+the netlist or with `correlations=`:
+
+    correlations:
+      - [lna.gain_db, lna.nf_db, -0.6]     # a hot LNA has less gain and more noise
+      - [lna.gain_db, ifamp.gain_db, 0.8]  # same process, same lot
+
+Draws go through a Gaussian copula: correlated normal draws, cut off at 3 sigma for 'normal', or mapped
+to flat ones for 'uniform' with the coefficient corrected so the flat draws have the one asked for.
 """
 from __future__ import annotations
 
@@ -41,6 +51,54 @@ def _get_path(spec: dict, keys: list):
     for k in keys:
         node = node[int(k)] if isinstance(node, list) else node[k]
     return node
+
+
+def _parse_correlations(items) -> list:
+    """[(a, b, rho)] from [[a, b, rho]], {(a, b): rho}, {'a,b': rho} or ['a,b=rho']."""
+    if isinstance(items, dict):
+        items = [(*(k if isinstance(k, (tuple, list)) else str(k).split(",")), v) for k, v in items.items()]
+    out = []
+    for x in items or ():
+        if isinstance(x, str):
+            pair, sep, r = x.partition("=")
+            x = (*pair.split(","), r) if sep else (x,)
+        if len(x) != 3:
+            raise ValueError(f"correlation {x!r}: write it as two parameters and a coefficient, a,b=-0.6")
+        a, b, r = (str(x[0]).strip(), str(x[1]).strip(), x[2])
+        try:
+            r = float(r)
+        except (TypeError, ValueError):
+            raise ValueError(f"correlation of {a} with {b}: {r!r} isn't a number") from None
+        if not -1 <= r <= 1:
+            raise ValueError(f"correlation of {a} with {b} is {r:g}: a coefficient lies between -1 and 1")
+        if a == b:
+            raise ValueError(f"{a} is correlated with itself")
+        out.append((a, b, r))
+    return out
+
+
+def _correlated(rng, runs: int, names: list, pairs: list, dist: str) -> np.ndarray:
+    """runs x params draws in [-1, 1] with the asked correlations (see the module's notes)."""
+    n = len(names)
+    at = {nm: j for j, nm in enumerate(names)}
+    m = np.eye(n)
+    for a, b, r in pairs:
+        for nm in (a, b):
+            if nm not in at:
+                raise ValueError(f"correlation with {nm!r}: it has no tolerance")
+        i, j = at[a], at[b]
+        # a flat draw made from a normal one keeps a little less correlation: ask the normal one for more
+        m[i, j] = m[j, i] = 2 * math.sin(math.pi * r / 6) if dist == "uniform" else r
+    w, v = np.linalg.eigh(m)
+    if w.min() < -1e-9:
+        raise ValueError("those correlations contradict each other: no set of parameters can have them all "
+                         "(A with B and B with C strongly alike, say, but A with C opposite)")
+    root = v * np.sqrt(np.clip(w, 0, None))
+    x = rng.standard_normal((runs, n)) @ root.T
+    if dist == "normal":
+        return np.clip(x / 3, -1.0, 1.0)
+    from scipy.special import erf
+    return erf(x / math.sqrt(2))
 
 
 def _parse_specs(specs) -> list:
@@ -84,6 +142,12 @@ class MonteCarlo:
     nominal: dict           # metric -> value with every parameter at nominal
     specs: list = field(default_factory=list)
     failed: int = 0
+    correlations: list = field(default_factory=list)   # (a, b, rho asked)
+
+    def drawn_correlation(self, a: str, b: str) -> float:
+        """The correlation the draws of two parameters ended up with."""
+        names = [p[0] for p in self.params]
+        return float(np.corrcoef(self.draws[:, names.index(a)], self.draws[:, names.index(b)])[0, 1])
 
     def _ok(self, metric: str) -> np.ndarray:
         x = self.results[metric]
@@ -139,7 +203,9 @@ class MonteCarlo:
         return x.tolist(), (100 * np.arange(1, len(x) + 1) / max(len(x), 1)).tolist()
 
     def table(self) -> str:
-        lines = [f"{self.runs} runs, {len(self.params)} tolerances, {self.dist}, seed {self.seed}", "",
+        k = len(self.correlations)
+        lines = [f"{self.runs} runs, {len(self.params)} tolerances" +
+                 (f", {k} correlation{'s' if k > 1 else ''}" if k else "") + f", {self.dist}, seed {self.seed}", "",
                  f"{'figure':<8} {'nominal':>8} {'mean':>8} {'std':>6} {'min':>8} {'5%':>8} {'95%':>8} {'max':>8}  driven by"]
         for k in METRICS:
             s = self.stats(k)
@@ -149,6 +215,10 @@ class MonteCarlo:
             nom = "-" if s["nominal"] is None or math.isinf(s["nominal"]) else f"{s['nominal']:.2f}"
             lines.append(f"{SHORT[k]:<8} {nom:>8} {s['mean']:8.2f} {s['std']:6.2f} {s['min']:8.2f} {s['p5']:8.2f} "
                          f"{s['p95']:8.2f} {s['max']:8.2f}  {why}".rstrip())
+        if self.correlations:
+            lines += ["", "correlated, as asked and as drawn (drivers that move together share their influence, "
+                          "so their shares can add to more than 100%):"]
+            lines += [f"  {a} with {b}: {r:+.2f}, {self.drawn_correlation(a, b):+.2f}" for a, b, r in self.correlations]
         if self.specs:
             lo, hi = self.yield_interval()
             lines += ["", f"yield {100 * self.yield_fraction:.1f}% (95% interval {100 * lo:.1f} to {100 * hi:.1f}%)"]
@@ -165,15 +235,20 @@ class MonteCarlo:
         lo_hi = self.yield_interval()
         return {"runs": self.runs, "dist": self.dist, "seed": self.seed, "failed": self.failed,
                 "params": [{"name": n, "nominal": v, "tolerance": a} for n, v, a in self.params],
+                "correlations": [{"a": a, "b": b, "asked": r, "drawn": self.drawn_correlation(a, b)}
+                                 for a, b, r in self.correlations],
                 "figures": {k: {**(self.stats(k) or {}), "drivers": self.drivers(k)} for k in METRICS},
                 "yield": self.yield_fraction, "yield_interval": list(lo_hi) if lo_hi else None}
 
 
 def monte_carlo(circuit: Circuit, runs: int = 500, tolerances: dict | None = None, specs=(), dist: str = "normal",
-                seed: int = 1, settings: Settings | None = None, workers: int | None = 1, **budget_kw) -> MonteCarlo:
+                seed: int = 1, settings: Settings | None = None, workers: int | None = 1, correlations=None,
+                **budget_kw) -> MonteCarlo:
     """Repeat receiver_budget() with each toleranced parameter drawn at random.
 
     tolerances: {'block.param': amount} added to, and overriding, those in the netlist.
+    correlations: [(a, b, rho)], {(a, b): rho} or ['a,b=rho'], added to the netlist's (a pair given again
+    takes the new coefficient).
     specs: limits for the yield, like 'nf_db<=4' or 'sfdr_db>=80'. Other keywords go to receiver_budget.
     workers: processes; None uses one per physical core. Above 1, a calling script needs the usual
     `if __name__ == "__main__":` guard, and if the workers can't start the runs stay in-process.
@@ -208,8 +283,13 @@ def monte_carlo(circuit: Circuit, runs: int = 500, tolerances: dict | None = Non
         if a < 0:
             raise ValueError(f"tolerance on {name!r} can't be negative")
 
+    pairs = {frozenset((a, b)): (a, b, r) for a, b, r in
+             _parse_correlations(getattr(circuit, "correlations", None)) + _parse_correlations(correlations)}
+    pairs = list(pairs.values())
     rng = np.random.default_rng(seed)
-    if dist == "normal":
+    if pairs:
+        z = _correlated(rng, runs, [p[0] for p in params], pairs, dist)
+    elif dist == "normal":
         z = np.clip(rng.standard_normal((runs, len(params))) / 3, -1.0, 1.0)
     else:
         z = rng.uniform(-1.0, 1.0, (runs, len(params)))
@@ -241,4 +321,4 @@ def monte_carlo(circuit: Circuit, runs: int = 500, tolerances: dict | None = Non
         c, st = from_dict(base)
         receiver_budget(c, settings=st, **budget_kw)
     results = {k: np.array([r[k] if r is not None and math.isfinite(r[k]) else math.nan for r in rows]) for k in METRICS}
-    return MonteCarlo(runs, dist, seed, params, draws, results, nominal or {}, limits, sum(r is None for r in rows))
+    return MonteCarlo(runs, dist, seed, params, draws, results, nominal or {}, limits, sum(r is None for r in rows), pairs)

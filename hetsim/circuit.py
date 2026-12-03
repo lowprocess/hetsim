@@ -50,6 +50,7 @@ class Circuit:
         self.blocks: dict[str, Block] = {}
         self.wires: dict[PortRef, PortRef] = {}
         self.layout: dict = {}   # free-form GUI data (positions...), carried through netlists
+        self.correlations: list = []   # [a, b, rho] between tolerances (hetsim.tolerance); the solvers ignore it
 
     # -- construction -----------------------------------------------------
     def add(self, name: str, block: Block) -> Block:

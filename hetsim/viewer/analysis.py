@@ -49,6 +49,7 @@ def options(model) -> dict:
             if p["kind"] in ("number", "level") and (not p["optional"] or p["enabled"]) and not p["path"].endswith("phase"):
                 vary.append({"path": f"{g['block']}.{p['path']}", "value": p["value"], "min": p["min"], "max": p["max"]})
     return {"sources": sources, "ports": ports, "outputs": outputs, "vary": vary, "tolerances": tolerances_of(c),
+            "correlations": len(c.correlations),
             "vcos": [n for n, b in c.blocks.items() if b.kind == "vco"],
             "metrics": [{"id": k, "label": v[0], "unit": v[1]} for k, v in METRICS.items()]}
 

@@ -67,5 +67,5 @@ In priority order:
 
 ### Tolerances
 
-- **Draws are independent.** Parameters that move together on a real part, such as gain and NF, can't be correlated.
-- **Which tolerance decides is approximate.** It uses squared correlation, which is rough where a response is strongly nonlinear, such as at a filter edge.
+- **Correlation is linear and fixed.** A correlation is one coefficient between two parameters, the same across the range; a part whose gain and NF move together only at temperature extremes, or a lot that shifts every part by one offset, isn't modelled beyond that.
+- **Which tolerance decides is approximate.** It uses squared correlation, which is rough where a response is strongly nonlinear, such as at a filter edge. Correlated parameters share their influence, so their shares can add to more than 100 %.

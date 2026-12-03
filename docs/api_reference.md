@@ -83,7 +83,7 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `receiver_budget(circuit, source, tone, port, bw, offset, snr_db)` | `Budget`: stages, sensitivity, dynamic range, what sets each |
 | `compare_budgets(budgets)` | Text: several budgets side by side |
 | `budget_sweep(circuit, param, values, ...)` | `BudgetSweep`: the budget with one parameter stepped |
-| `monte_carlo(circuit, runs, tolerances, specs, dist, seed)` | `MonteCarlo`: spread, drivers and yield over the tolerances |
+| `monte_carlo(circuit, runs, tolerances, specs, dist, seed, correlations)` | `MonteCarlo`: spread, drivers and yield over the tolerances, with `correlations` as `[(a, b, rho)]` on top of the netlist's |
 
 `hetsim.fracn` holds the fractional-N model on its own: `modulator_sequence(frac, order, modulus, seed, dither)` for the
 timing error of each divided edge, `detector_drive(...)` for what a charge pump makes of it, and

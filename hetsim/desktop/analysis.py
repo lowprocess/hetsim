@@ -227,8 +227,9 @@ class AnalysisDialog(QDialog):
                                  "A small figure asks for a profile that falls away flat")
         form.addRow("PLL", _row(self.vco, self.start, self.max_peak, QLabel("dB peaking"), self.max_spur, QLabel("dBc spur"),
                                 self.max_hump, QLabel("dB hump")))
-        n = len(self.opts["tolerances"])
-        form.addRow("Tolerances", _row(QLabel(f"{n} in the netlist; runs"), self.runs, self.specs))
+        n, k = len(self.opts["tolerances"]), self.opts.get("correlations", 0)
+        corr = f", {k} correlation{'s' if k > 1 else ''}" if k else ""
+        form.addRow("Tolerances", _row(QLabel(f"{n}{corr} in the netlist; runs"), self.runs, self.specs))
         buttons = QHBoxLayout()
         for text, fn in (("Noise figure", self.run_noise), ("VSWR at every wire", self.run_wires),
                          ("VSWR sweep", self.run_match), ("Receiver budget", self.run_budget),

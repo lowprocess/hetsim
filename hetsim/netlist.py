@@ -18,6 +18,9 @@
 A block may carry `tolerance: {param: amount}`, e.g. `tolerance: {gain_db: 1.5, f0: 50kHz}`: the
 +/- spread hetsim.tolerance gives that parameter. The solvers ignore it; it is preserved on save.
 
+`correlations: [[lna.gain_db, lna.nf_db, -0.6], ...]` makes two toleranced parameters move together in a
+Monte Carlo, as parameters of one part, one lot or one temperature do. Preserved on save.
+
 A block may carry `limits: {param: [min, max]}`, e.g. `limits: {fc: [10MHz, 50MHz]}` or
 `limits: {tones.0.power: [-100, -20]}`: the range the viewer's slider for that parameter
 keeps to. The engine ignores it; it is preserved on save.
@@ -68,6 +71,10 @@ def from_dict(d: dict, base_dir: Path | None = None) -> tuple[Circuit, Settings]
     for a, b in d.get("wires", []):
         c.connect(a, b)
     c.layout = d.get("layout", {})
+    corr = d.get("correlations") or []
+    if not isinstance(corr, list) or not all(isinstance(x, (list, tuple)) and len(x) == 3 for x in corr):
+        raise ValueError("correlations must be a list of [block.param, block.param, coefficient]")
+    c.correlations = [[str(a), str(b), r] for a, b, r in corr]
     st = Settings(**d.get("settings", {}))
     return c, st
 
@@ -83,6 +90,8 @@ def to_dict(c: Circuit, settings: Settings | None = None) -> dict:
         if getattr(b, "tolerance", None):
             d["blocks"][name]["tolerance"] = b.tolerance
     d["wires"] = [list(w) for w in c.wire_list()]
+    if c.correlations:
+        d["correlations"] = [list(x) for x in c.correlations]
     if c.layout:
         d["layout"] = c.layout
     return d
