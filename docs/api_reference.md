@@ -63,7 +63,7 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `PLL.noise_hump` | How far the phase noise climbs back up as the offset grows, dB; 0 for a profile that only falls |
 | `optimise_loop_filter(circuit, vco, ...)` | `LoopChoice`: the bandwidth and phase margin with the least phase noise and quickest lock within limits on peaking, spurs and noise hump (`max_peaking_db`, `max_spur_dbc`, `max_hump_db`, `noise_slack`); `.table()`, `.apply(circuit)`, `.hump_cost()` |
 | `PLL.spurs()`, `noise`, `phase_noise(offset)`, `integrated_noise()` | Reference spurs and phase noise by contribution: `reference`, `detector`, `divider`, `vco`, `filter` (the loop filter's resistors), `modulator`, `offset` |
-| `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips`, `overshoot` |
+| `PLL.transient(start, duration)` | `Transient`: `t`, `freq`, `vtune`, `phase_error`, `lock_time(tol)`, `cycle_slips`, `overshoot`, and with a detector's `sensitivity_dbm`, `lost` (no feedback signal) and `dropouts` |
 | `PLL.summary()`, `noise_table()` | Text output |
 
 ## Analyses

@@ -150,7 +150,8 @@ def _pll(c, req: dict) -> dict:
         lock = tr.lock_time()
         text += (f"\n\nlock transient from {_ff(start)}: " +
                  (f"within 1 ppm after {_ft(lock)}" if lock is not None else f"not locked after {_ft(tr.t[-1])}") +
-                 (f", {tr.cycle_slips} cycle slip(s)" if tr.cycle_slips else ""))
+                 (f", {tr.cycle_slips} cycle slip(s)" if tr.cycle_slips else "") +
+                 (f", {tr.dropouts} spell(s) with the feedback below {p.detector}'s sensitivity" if tr.dropouts else ""))
         t, tu = _scaled(tr.t.tolist(), ((1.0, "s"), (1e-3, "ms"), (1e-6, "µs"), (1e-9, "ns")))
         err, eu = _scaled((tr.freq - tr.target).tolist(), ((1e6, "MHz"), (1e3, "kHz"), (1.0, "Hz")))
         charts += [_chart("lock", f"{name}: frequency while locking, against {_ff(tr.target)}", t, f"Time ({tu})", "", eu,

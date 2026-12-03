@@ -207,6 +207,10 @@ class PhaseDetector(Block):
         headroom_v           (pfd) inside each end of the compliance range, the pump that drives towards
                              that end loses its current, linearly to none at the end: the up pump near the
                              top, the down pump near the bottom. 0 (the default) is a hard edge
+        sensitivity_dbm      the weakest input it counts edges from. In the lock transient, a filter in the
+                             feedback path (an offset loop's IF filter) that takes the signal below it
+                             leaves the detector with no feedback: a phase-frequency detector then drives
+                             as hard as it can towards a faster feedback, a mixer type not at all
         mismatch_pct may also be a table [[volts, percent], ...] against the pump's output voltage, as a
         data sheet plots it; it is interpolated, and held flat past its ends.
 
@@ -220,10 +224,12 @@ class PhaseDetector(Block):
     ripple_harmonics = 3
 
     def __init__(self, mode="pfd", icp_ma=1.0, kd=0.5, leakage_na=None, noise_floor_dbc_hz=None, mismatch_pct=None,
-                 on_time_ns=None, dead_zone_ps=None, compliance_v=None, headroom_v=None, vswr=None):
+                 on_time_ns=None, dead_zone_ps=None, compliance_v=None, headroom_v=None, sensitivity_dbm=None,
+                 vswr=None):
         super().__init__(mode=mode, icp_ma=icp_ma, kd=kd, leakage_na=leakage_na,
                          noise_floor_dbc_hz=noise_floor_dbc_hz, mismatch_pct=mismatch_pct, on_time_ns=on_time_ns,
-                         dead_zone_ps=dead_zone_ps, compliance_v=compliance_v, headroom_v=headroom_v, vswr=vswr)
+                         dead_zone_ps=dead_zone_ps, compliance_v=compliance_v, headroom_v=headroom_v,
+                         sensitivity_dbm=sensitivity_dbm, vswr=vswr)
         if mode not in PD_MODES:
             raise ValueError(f"phase detector mode must be one of {PD_MODES}, not {mode!r}")
         self.mode = mode
@@ -248,6 +254,7 @@ class PhaseDetector(Block):
                 raise ValueError(f"compliance_v must be [low, high] volts with high above low, not {compliance_v!r}")
             self.compliance = (lo, hi)
         self.headroom = float(parse_si(headroom_v)) if headroom_v is not None else 0.0
+        self.sensitivity = parse_db(sensitivity_dbm) if sensitivity_dbm is not None else None
         if self.headroom < 0 or (self.compliance and 2 * self.headroom > self.compliance[1] - self.compliance[0]):
             raise ValueError("headroom_v can't be negative, or more than half the compliance range")
         self.on_time = float(on_time_ns) * 1e-9 if on_time_ns is not None else 0.0

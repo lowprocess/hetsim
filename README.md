@@ -417,7 +417,7 @@ print(pll.transient(start="98.7MHz").lock_time())
 | type | what it models |
 |---|---|
 | `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
-| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one, and `compliance_v` with `headroom_v` limits its output voltage |
+| `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one, and `compliance_v` with `headroom_v` limits its output voltage. `sensitivity_dbm` is the weakest feedback it counts, for the lock transient |
 | `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one. `pole_ratio` (0.3) spaces a designed filter's extra poles, and `resistor_noise: false` leaves its resistors' thermal noise out |
 | `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N |
 | `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
@@ -510,6 +510,14 @@ so its output always has the sign of the frequency error and the loop is steered
 without overshooting for it; `cycle_slips` counts the wraps. For small steps it matches the linear
 closed loop's step response within 0.2 % of the step (1.2 % with an order-1 filter). A mixer-type detector fails to pull in from far away, as
 a real one does.
+
+The detector sees the feedback signal's real frequency: a mixer's difference is its size, so an offset
+loop's sense turns round when the VCO crosses the offset oscillator. Give the detector `sensitivity_dbm`
+and the transient also follows the feedback signal's level through the filters on its way: below the
+sensitivity the detector has no feedback, and a phase-frequency detector then drives flat out towards a
+faster one (a mixer type drives nothing). That pulls a VCO back into an IF filter from one side and
+runs it to the end of its range from the other. `Transient.lost` marks when, and `dropouts` counts the
+spells. The level at lock comes from a solve of the circuit.
 
 With the same 5 kHz bandwidth and 50° margin, from `examples/pll_example.py`:
 
@@ -686,8 +694,10 @@ the reference spur down with it. What it costs:
 - **More than one lock point**, and a detector whose sense reverses on the other side.
 - **Harder acquisition.** The frequency error reaches the detector undivided, a hundred times the
   loop bandwidth here, so the loop slips cycles all the way in where the divider loop pulls straight
-  in. A real one also loses the signal once the difference leaves the IF filter, which the transient
-  doesn't model; such loops are usually steered close first.
+  in. With a bandpass IF filter, 50 MHz and 20 MHz wide, and a detector needing −10 dBm, it also
+  loses the signal: from 1.03 GHz the detector drives the difference up into the filter and the loop
+  locks in 6 µs, but from 1.07 GHz it drives it further out, and the VCO ends at the top of its range.
+  Such loops are steered close first.
 - **A filter that isn't interchangeable.** The divider loop's order-2 filter, as components, gives
   the offset loop 3.4 MHz of bandwidth and 8° of margin.
 

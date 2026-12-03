@@ -186,6 +186,41 @@ def trace_paths(circuit, port, _seen=frozenset()) -> list[tuple[dict, tuple]]:
             for form, passed in trace_paths(circuit, (name, "in"), seen)]
 
 
+def _stage_forms(circuit, port, vco: str, _seen=frozenset()) -> list[tuple[dict, list]]:
+    """As trace_paths, for the paths that carry `vco`: each with [(two-port, form of the frequency through it)],
+    the filters, amplifiers and pads the signal passes, to see what they do to it as its frequency moves."""
+    drv = circuit.wires.get(port)
+    if drv is None or drv in _seen:
+        return []
+    seen = _seen | {drv}
+    name, p = drv
+    b = circuit.blocks[name]
+    if b.kind in ("source", "vco"):
+        return [({name: Fraction(1)}, [])]
+    if b.kind == "splitter":
+        return _stage_forms(circuit, (name, "sum"), vco, seen)
+    if "lo" in b.ports and "rf" in b.ports:
+        signs = {"upper": [(-1, 1)], "lower": [(1, -1)]}.get(getattr(b, "sideband", None), [(1, -1), (-1, 1), (1, 1)])
+        out = []
+        for lo_form, lo_st in _stage_forms(circuit, (name, "lo"), vco, seen):
+            for rf_form, rf_st in _stage_forms(circuit, (name, "rf"), vco, seen):
+                for k_lo, k_rf in signs:
+                    form = {o: k_lo * c for o, c in lo_form.items()}
+                    for o, c in rf_form.items():
+                        form[o] = form.get(o, 0) + k_rf * c
+                    out.append(({o: c for o, c in form.items() if c}, lo_st + rf_st))
+        return out
+    if "in" not in b.ports:
+        return []
+    scale = 1 / b.n if b.kind == "divider" else Fraction(b.n) if b.kind == "multiplier" else Fraction(1)
+    out = []
+    for form, st in _stage_forms(circuit, (name, "in"), vco, seen):
+        if isinstance(b, TwoPort) and b.kind != "loop_filter" and vco in form:
+            st = st + [(b, form)]
+        out.append(({o: c * scale for o, c in form.items()}, st))
+    return out
+
+
 def _divider_noise(circuit, port, gain: float = 1.0, _seen=frozenset()) -> float:
     """The phase noise the dividers behind an input port add of their own (their floor_dbc_hz), as it arrives
     at the port: rad^2/Hz against the carrier there, summed. Each is scaled by what follows it, as any phase
@@ -264,6 +299,8 @@ class Transient:
     target: float             # the lock frequency
     start: float
     cycle_slips: int = 0      # whole cycles of phase the loop lost on the way in
+    dropouts: int = 0         # times the feedback signal fell below the detector's sensitivity
+    lost: np.ndarray | None = None   # ...and when: True where the detector had no feedback signal
 
     def lock_time(self, tol=None) -> float | None:
         """Time after which the frequency stays within `tol` Hz of the lock frequency (default: 1 ppm
@@ -312,6 +349,9 @@ class PLL:
     compliance: tuple | None = None  # the pump's output range, volts
     pump_now: object = field(default=None, repr=False, compare=False)   # v -> (current, mismatch, standing): the transient's pump
     network: tuple | None = None     # (order, components) of a passive loop filter, for the pump's own node in the transient
+    sensitivity: float | None = None # dBm: below this the detector sees no feedback signal
+    fb_stages: list = field(default_factory=list, repr=False, compare=False)   # [(two-port, form)] in the feedback path
+    fb_level: object = field(default=None, repr=False, compare=False)          # () -> dBm at the detector's feedback input, locked
     feedback_text: str = ""          # an offset loop's feedback, in words
     mode: str = "pfd"
     sampled: bool = False            # the detector compares once a cycle, so the loop gain has images (a pfd)
@@ -633,6 +673,34 @@ class PLL:
             v = g * (float(c0 @ x_) + d0 * u) if ns else g * d0 * u
             return min(max(f0 + kv * (v - v0), lo), hi), v
 
+        # the feedback signal's frequency, and the loop's sense: c_v f + offset reaches the detector, which counts
+        # its size; the wiring is taken to put the VCO's side where the loop pulls the right way at the lock
+        c_v = (-1.0 if self.inverted else 1.0) / n
+        sense = -1.0 if self.inverted else 1.0
+        rest, f_pd = self.offset, self.f_pd
+        gate = None
+        if self.sensitivity is not None and self.fb_stages:
+            if "_fb_dbm" not in self.__dict__:
+                self.__dict__["_fb_dbm"] = self.fb_level() if self.fb_level else None
+            at_lock = self.__dict__["_fb_dbm"]
+            if at_lock is not None and math.isfinite(at_lock):
+                def through(f_):
+                    """dB the feedback path's two-ports pass with the VCO at f_ (an array)."""
+                    return sum(np.asarray(b.s21_db(np.abs(cv * f_ + r)), float).reshape(np.shape(f_))
+                               for b, cv, r in self.fb_stages)
+                span = abs(f_start - target) + 1e-3 * target
+                grid = np.linspace(max(min(f_start, target) - span, lo), min(max(f_start, target) + span, hi), 8001)
+                loss = through(grid) - through(np.array([target]))[0]
+                margin = at_lock - self.sensitivity
+
+                def sees(f_):
+                    """Whether the detector still sees the feedback with the VCO at f_."""
+                    return float(np.interp(f_, grid, loss)) > -margin
+                gate = sees
+                if margin <= 0:
+                    raise PLLError(f"the feedback signal at {self.detector}, {at_lock:.1f} dBm, is below its "
+                                   f"sensitivity of {self.sensitivity:g} dBm even in lock")
+
         err = float(phase)
         if pfd and standing:      # start where the settled loop sits: the pump making up its standing current
             need = -standing / kd_full
@@ -645,16 +713,36 @@ class PLL:
             f_now, v_now = vco_freq(x, mean_drive(err, err)[0])
         fs[0], vs[0], es[0] = f_now, v_now, err
         slips = 0
+        lost = np.zeros(steps + 1, bool)
         for i in range(1, steps + 1):
             for _ in range(sub):
+                if gate is not None:
+                    now = gate(f_now)
+                    if not now:          # no feedback: a pfd drives flat out towards a faster one, a mixer not at all
+                        if pump_now is not None:
+                            kd_full, mismatch, standing = pump_now(v_pump(x, u))
+                        u = sense * kd_full * (1 + sense * mismatch / 2) if pfd else 0.0
+                        xn = ad @ x + bd * u if ns else x
+                        if rails is not None:
+                            vp = float(c_in @ xn) + d_in * u
+                            if vp > rails[1] or vp < rails[0]:
+                                edge = rails[1] if vp > rails[1] else rails[0]
+                                per = float(c_in @ bd) + d_in
+                                u = (edge - float(c_in @ (ad @ x))) / per if per else 0.0
+                                xn = ad @ x + bd * u
+                        x = xn
+                        f_now, v_now = vco_freq(x, u)
+                        err = 0.0           # it starts afresh when the signal comes back
+                        lost[i] = True
+                        continue
                 if pump_now is not None:
                     kd_full, mismatch, standing = pump_now(v_pump(x, u))
-                w0 = two_pi * (target - f_now) / n
+                w0 = two_pi * sense * (f_pd - abs(c_v * f_now + rest))
                 # predictor: the error's rate from where the VCO is; corrector: the mean of that and where it gets to
                 u, _, _ = mean_drive(err, err + w0 * h)
                 xp = ad @ x + bd * u if ns else x
                 fp, _ = vco_freq(xp, u)
-                u, err, slipped = mean_drive(err, err + (w0 + two_pi * (target - fp) / n) * h / 2)
+                u, err, slipped = mean_drive(err, err + (w0 + two_pi * sense * (f_pd - abs(c_v * fp + rest))) * h / 2)
                 slips += slipped
                 if ns:
                     xn = ad @ x + bd * u
@@ -671,7 +759,8 @@ class PLL:
             fs[i], vs[i], es[i] = f_now, v_now, err
         if not pfd:         # a mixer-type detector's error runs on: every turn of it is a cycle slipped
             slips = int(np.abs(es).max() // two_pi) if len(es) else 0
-        return Transient(ts, fs, vs, es, self.target, f_start, slips)
+        dropouts = int(np.count_nonzero(lost[1:] & ~lost[:-1]))     # spells without the feedback, a step apart
+        return Transient(ts, fs, vs, es, self.target, f_start, slips, dropouts, lost if gate is not None else None)
 
     # -- text ---------------------------------------------------------------
     def summary(self) -> str:
@@ -1055,6 +1144,19 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
     pll.f_pd, pll.target = f_pd, target
     pll.r, pll.n = ref_spec.freq / f_pd, 1 / abs(c_v)
     pll.offset, pll.inverted, pll.feedback = rest, c_v < 0, {o: float(c) for o, c in fb_form.items()}
+    if pd.sensitivity is not None:      # what the feedback path's filters do to the signal as the VCO moves
+        pll.sensitivity = pd.sensitivity
+        for form, stages in _stage_forms(circuit, (pd_name, fb[0]), name):
+            if form == fb_form:
+                pll.fb_stages = [(b, float(f[name]), sum(float(c) * tones[o].freq for o, c in f.items() if o != name))
+                                 for b, f in stages]
+                break
+
+        def fb_level(circuit=circuit, port=(pd_name, fb[0]), f_pd=f_pd):
+            """The feedback signal's level at the detector with the loop locked, from a solve of the circuit."""
+            sp = circuit.simulate().incident(port)
+            return sp.total_dbm(f_pd * (1 - 1e-6), f_pd * (1 + 1e-6))
+        pll.fb_level = fb_level
     offset_loop = len(fb_form) > 1
 
     # the loop filter, for this loop

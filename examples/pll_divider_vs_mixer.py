@@ -12,8 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
-from hetsim import VCO, Attenuator, LoopFilter, Source, load, optimise_loop_filter
-from hetsim.units import fmt_freq
+from hetsim import VCO, Attenuator, Filter, LoopFilter, PhaseDetector, Source, load, optimise_loop_filter
+from hetsim.units import fmt_freq, parse_freq
 
 HERE = Path(__file__).parent
 OFFSETS = (1e3, 1e4, 1e5, 1e6)
@@ -97,6 +97,19 @@ def main():
     td, to = pd.transient(start="1.03GHz", duration=300e-6), po.transient(start="1.03GHz", duration=300e-6)
     for name, p, tr in (("divider loop", pd, td), ("offset loop", po, to)):
         print(f"  {name:<14}error at the detector {fmt_freq(20e6 / p.n, 3):>9} against {fmt_freq(p.f_pd):>6}: " + lock_text(tr))
+
+    print("\nThe transient above passes the 50 MHz difference whatever its frequency. With a bandpass IF filter, 50 MHz")
+    print("and 20 MHz wide, and a detector that counts edges only above -10 dBm, the offset loop (its own filter) can lose")
+    print("the signal on the way in. A phase-frequency detector with no feedback drives flat out towards a faster one:")
+    bp = loops(same=False)[1]
+    bp.replace("iff", Filter(response="bandpass", family="butter", order=3, f0="50MHz", bw="20MHz"))
+    bp.replace("pfd", PhaseDetector(mode="pfd", icp_ma=5, leakage_na=5, noise_floor_dbc_hz=-225, sensitivity_dbm=-10))
+    pb = bp.pll("vco")
+    for start in ("1.03GHz", "1.045GHz", "1.06GHz", "1.07GHz"):
+        tr = pb.transient(start=start, duration=100e-6)
+        spells = f", {tr.dropouts} spell{'s' if tr.dropouts != 1 else ''} without it" if tr.dropouts else ", never lost"
+        end = "" if tr.locked else f", stuck at {fmt_freq(tr.freq[-1], 4)}"
+        print(f"  from {start:<8} difference {fmt_freq(abs(parse_freq(start) - 1e9), 3):>7}: {lock_text(tr)}{spells}{end}")
 
     print("\nThe filters are not interchangeable. The divider loop's order-2 filter, as components, in each loop:")
     d2 = loops()[0]

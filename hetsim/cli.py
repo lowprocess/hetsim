@@ -420,7 +420,8 @@ def _run_pll(a, circuit):
             print(f"  lock transient from {tr.start:.10g} Hz: " +
                   (f"within {within} after {lt * 1e6:.4g} µs" if lt is not None else
                    f"not within {within} after {tr.t[-1] * 1e6:.4g} µs") +
-                  (f", {tr.cycle_slips} cycle slip(s)" if tr.cycle_slips else ""))
+                  (f", {tr.cycle_slips} cycle slip(s)" if tr.cycle_slips else "") +
+                  (f", {tr.dropouts} spell(s) with the feedback below {p.detector}'s sensitivity" if tr.dropouts else ""))
         if a.noise:
             print(p.noise_table())
         print()

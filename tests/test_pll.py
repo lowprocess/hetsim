@@ -1337,3 +1337,81 @@ def test_viewer_edits_the_pumps_range():
     assert "2.900 V, near the top of its range: its up pump has 20 % of its current" in out["warnings"]
     assert "dead zone" not in out["warnings"]
     assert m.base["blocks"]["pd"]["compliance_v"] == [0.5, 4.5]          # the netlist itself is unchanged
+
+
+# ---------------------------------------------------------------- losing the feedback on the way in
+def if_loop(sensitivity=-10, mode="pfd", **vco):
+    """The offset loop with its own filter, a 50 MHz bandpass IF filter 20 MHz wide, and a detector that needs
+    `sensitivity` dBm to count edges."""
+    from hetsim import Filter
+    c, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    c.replace("iff", Filter(response="bandpass", family="butter", order=3, f0="50MHz", bw="20MHz"))
+    if mode == "pfd":
+        c.replace("pfd", PhaseDetector(icp_ma=5, leakage_na=5, sensitivity_dbm=sensitivity))
+    else:
+        c.replace("pfd", PhaseDetector(mode="mixer", kd=0.5, sensitivity_dbm=sensitivity))
+        c.replace("lf", LoopFilter(order=2, bw="1MHz", phase_margin_deg=60, r1="1k"))
+    if vco:
+        c.replace("vco", VCO(**{**dict(f0="1.04GHz", kvco="20MHz", fmin="1.01GHz", fmax="1.09GHz", power_dbm=10,
+                                       name="LO"), **vco}))
+    return c
+
+
+def test_detector_loses_the_feedback_outside_the_if_filter():
+    c = if_loop()
+    p = c.pll("vco")
+    assert p.sensitivity == -10 and [(b.name, cv, r) for b, cv, r in p.fb_stages] == [("iff", 1.0, -1e9)]
+    assert p.fb_level() == pytest.approx(0, abs=0.1)        # 10 dBm, split, through the mixer: about 0 dBm at the detector
+    near = p.transient(start="1.045GHz", duration=100e-6)
+    assert near.locked and near.dropouts == 0 and not near.lost.any()
+    # 70 MHz is 13 dB down the filter's skirt: lost, and the detector drives towards a faster feedback, the wrong way
+    far = p.transient(start="1.07GHz", duration=100e-6)
+    assert not far.locked and far.dropouts == 1 and far.lost[1:].all() and far.freq[-1] == pytest.approx(1.09e9)
+    # 30 MHz is lost too, but there "faster" is the right way: it comes back into the filter and locks
+    low = p.transient(start="1.03GHz", duration=100e-6)
+    assert low.locked and low.dropouts >= 1 and low.lost[1] and not low.lost[-1]
+    # a detector that needs less signal never loses it from there
+    deaf = if_loop(sensitivity=-40).pll("vco").transient(start="1.07GHz", duration=100e-6)
+    assert deaf.locked and deaf.dropouts == 0
+    # without a sensitivity the filter isn't looked at
+    plain = load(EXAMPLES / "pll_offset_loop.yaml")[0].pll("vco").transient(start="1.07GHz", duration=100e-6)
+    assert plain.lost is None and plain.dropouts == 0
+    from hetsim import PLLError
+    with pytest.raises(PLLError, match="below its sensitivity of 10 dBm even in lock"):
+        if_loop(sensitivity=10).pll("vco").transient(start="1.07GHz")
+
+
+def test_mixer_detector_without_feedback_drives_nothing():
+    p = if_loop(mode="mixer").pll("vco")
+    tr = p.transient(start="1.07GHz", duration=20e-6)
+    assert tr.lost[1:].all() and np.ptp(tr.vtune) < 1e-9         # the filter holds where it was
+
+
+def test_offset_loop_whose_vco_crosses_the_offset_turns_round():
+    """The detector sees the size of the difference. Below the offset oscillator a difference under 50 MHz still
+    reads as too slow, so the loop pulls the VCO up through the offset and on to lock; one over 50 MHz reads as too
+    fast, and pulls it down, away from the lock, to the end of its range. 950 MHz is a lock point the loop runs from."""
+    c, _ = load(EXAMPLES / "pll_offset_loop.yaml")
+    c.replace("vco", VCO(f0="1.04GHz", kvco="20MHz", fmin="0.9GHz", fmax="1.09GHz", power_dbm=10, name="LO"))
+    p = c.pll("vco")
+    assert p.locked and p.freq == pytest.approx(1.05e9)
+    above = p.transient(start="1.01GHz", duration=50e-6)
+    through = p.transient(start="0.99GHz", duration=50e-6)
+    away = p.transient(start="0.93GHz", duration=50e-6)
+    assert above.locked and through.locked and through.freq.min() < 1e9
+    assert not away.locked and away.freq[-1] == pytest.approx(0.9e9)
+
+
+def test_feedback_loss_in_the_viewer_and_the_command_line(capsys, tmp_path):
+    from hetsim import to_dict
+    from hetsim.cli import main
+    from hetsim.viewer import ViewerModel
+    from hetsim.viewer.analysis import analyse
+    c = if_loop()
+    r = analyse(ViewerModel.from_circuit(c), {"kind": "pll", "vco": "vco", "start": "1.07GHz", "duration": "100e-6"})
+    assert "not locked after" in r["text"] and "1 spell(s) with the feedback below pfd's sensitivity" in r["text"]
+    import yaml
+    f = tmp_path / "if.yaml"
+    f.write_text(yaml.safe_dump(to_dict(c)))
+    assert main(["pll", str(f), "--from", "1.03GHz"]) == 0
+    assert "spell(s) with the feedback below pfd's sensitivity" in capsys.readouterr().out
