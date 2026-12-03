@@ -1140,6 +1140,12 @@ function hookPlot() {
     const b = document.createElement("div"); b.className = "t2"; b.textContent = who;
     tip.append(a, b);
     for (const l of labels) { const c = document.createElement("div"); c.textContent = l; tip.appendChild(c); }
+    const shared = p.kind === "tone" && (S.data.lines || []).find((x) => Math.abs(x.f - p.s.f) <= 1e-9 * Math.max(p.s.f, 1));
+    if (shared) {
+      const c = document.createElement("div"); c.className = "t2";
+      c.textContent = `with ${shared.n - 1} more on this frequency: ${shared.p.toFixed(2)} dBm together, ${shared.phased ? "with phase" : "in power"}`;
+      tip.appendChild(c);
+    }
     if (p.s.fund || (p.pr && p.pr.fund)) { const c = document.createElement("div"); c.className = "t2"; c.textContent = "fundamental mixer product"; tip.appendChild(c); }
     if (p.kind === "td" && !labels.length) { const c = document.createElement("div"); c.className = "t2"; c.textContent = "(not predicted by the tone solver)"; tip.appendChild(c); }
     if (p.kind === "sweep") {

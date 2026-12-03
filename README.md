@@ -46,9 +46,10 @@ print(r.incident("ant.out").table())                      # LO radiated from the
 
 **Tones carry their mixing vector.** Each source tone is a symbol (`RF`, `LO1`...).
 Every product is an integer combination of symbols, and its frequency follows from
-that. Products landing on the same frequency stay separate and labelled. The same
-product reached by two paths merges by power sum, or with its phase in the coherent
-solver (see Phase and electrical length).
+that. Products landing on the same frequency stay separate and labelled; `--combine`
+(or `Spectrum.combined()`) adds them up per frequency. The same product reached by two
+paths merges by power sum, or with its phase in the coherent solver (see Phase and
+electrical length).
 
 **Waves in both directions.** Each wire carries a forward and a reverse wave, and
 blocks map incident waves to outgoing waves at all their ports. The tone solver iterates
@@ -279,8 +280,20 @@ iteration remains for circuits without reflections, so their results don't chang
 - Reflections, parallel paths, IM from different stages (which then matches the budget's in-phase
   cascade), and conversion, including lower sidebands reversing phase. Levels match the time-domain
   solver on these.
-- Different products on one frequency stay separate and aren't summed in the tone solver. The time-domain
-  solver adds those too, so use it for image against wanted in one bin.
+- Different products on one frequency stay separate in the table, each with its own phase.
+  `run --combine` adds them per frequency as phasors, which is what the time-domain solver's bin
+  shows. With the coherent solver forced on (`--phase coherent`, or `coherent: true` in the netlist),
+  five products land on 10.7 MHz at the VHF example's IF output:
+
+  ```
+  python -m hetsim run examples/vhf_single_conversion.yaml -p ifamp.out --band 10.6MHz:10.8MHz \
+      --phase coherent --combine
+  ```
+
+  They come to −44.76 dBm together against −44.70 dBm in the time-domain bin. Added in power they'd
+  be −42.62 dBm, and all in phase −40.19 dBm; the table gives both for comparison. The power solver
+  has no phases, so there `--combine` adds in power. The viewers show the sum in a tone's tooltip,
+  and the time-domain table's products column says which way they were added.
 - Unspecified source phases are the same fixed pseudo-random values in both solvers.
 
 The power solver prunes each port at the floor as it goes. The coherent solver applies the floor to
@@ -1257,7 +1270,6 @@ The main ones, with the rest in [ROADMAP.md](ROADMAP.md):
 - Mixer LO harmonics have the signs of an ideal switching waveform, not a real mixer's own phases (see Reactive filters).
 - A `line` has a real `z0` but no dispersion beyond its loss, and no coupling to anything else.
 - Noise figure and the noise floor add noise in power, so correlated noise across reflections is approximate.
-- The coherent tone solver doesn't sum different products on one frequency. The time-domain solver does.
 - A phase-locked loop's lock transient is an averaged phase-domain model, without the ripple inside a reference cycle.
 
 ## Tests

@@ -1,5 +1,6 @@
 """The coherent tone solver and phased port match, against closed forms and the time-domain solver."""
 import cmath
+import json
 import math
 import time
 from pathlib import Path
@@ -806,3 +807,104 @@ def test_pattern_lu_solves_every_bin_as_a_dense_solve_would():
     with pytest.raises(np.linalg.LinAlgError):
         _PatternLU(swap.copy())
     assert np.allclose(_SparseLU(swap).solve(np.array([[1, 2, 3], [4, 5, 6]], complex)), [[4, 5, 6], [1, 2, 3]])
+
+
+# ---------------------------------------------------------------- products on one frequency
+def combiner(phase_deg):
+    c = Circuit()
+    c.add("a", Source(tones=[{"name": "A", "freq": "10MHz", "power": 0, "phase": 0}]))
+    c.add("b", Source(tones=[{"name": "B", "freq": "10MHz", "power": 0, "phase": phase_deg}]))
+    c.add("s", Splitter(excess_loss_db=0))
+    c.add("l", Load())
+    c.connect("a", "s.a")
+    c.connect("b", "s.b")
+    c.connect("s.sum", "l")
+    return c
+
+
+@pytest.mark.parametrize("ph, want", [(0, 10 * math.log10(2)), (90, 0.0), (120, -10 * math.log10(2))])
+def test_two_tones_on_one_frequency_add_with_phase(ph, want):
+    sp = on(combiner(ph)).incident("l.in")
+    assert sp.phased
+    (x,) = sp.combined()
+    assert len(x.tones) == 2 and x.phased and x.label == "A | B"
+    assert x.power_dbm == pytest.approx(want, abs=1e-6)
+    assert x.power_sum_dbm == pytest.approx(0.0, abs=1e-6)
+    assert x.peak_dbm == pytest.approx(10 * math.log10(2), abs=1e-6)
+
+
+def test_opposite_tones_cancel():
+    (x,) = on(combiner(180)).incident("l.in").combined()
+    assert x.power_dbm < -200
+
+
+def test_power_solver_adds_in_power():
+    sp = combiner(180).simulate().incident("l.in")
+    assert not sp.phased
+    (x,) = sp.combined()
+    assert not x.phased and x.power_dbm == pytest.approx(0.0, abs=1e-6) == x.power_sum_dbm
+
+
+def test_lone_products_and_band_limits():
+    c = combiner(0)
+    c.add("c", Source(tones=[{"name": "C", "freq": "20MHz", "power": -10}]))
+    sp = on(c).incident("s.b")   # only B arrives here, plus reflections of nothing
+    lines = sp.combined()
+    assert all(len(x.tones) == 1 for x in lines)
+    assert on(combiner(0)).incident("l.in").combined(fmin=11e6) == []
+
+
+VHF = Path(__file__).resolve().parent.parent / "examples" / "vhf_single_conversion.yaml"
+
+
+def vhf():
+    from hetsim.netlist import load
+    c, st = load(VHF)
+    st.coherent = True
+    return c, st
+
+
+def test_if_products_on_one_frequency_match_td():
+    c, st = vhf()
+    sp = c.simulate(st)["ifamp.out"]
+    (x,) = sp.combined(10.6e6, 10.8e6)
+    assert len(x.tones) == 5 and x.phased
+    assert x.power_dbm == pytest.approx(-44.76, abs=0.02)
+    assert x.power_sum_dbm == pytest.approx(-42.62, abs=0.02)
+    assert x.peak_dbm == pytest.approx(-40.19, abs=0.02)
+    tds = c.simulate_td(st)
+    td = dict(tds.spectrum("ifamp.out").peaks(-300))
+    f = min(td, key=lambda k: abs(k - 10.7e6))
+    assert td[f] == pytest.approx(x.power_dbm, abs=0.15)
+    tab = tds.spectrum("ifamp.out").table(10.6e6, 10.8e6)
+    assert "with phase" in tab
+
+
+def test_cli_combine(capsys):
+    from hetsim.cli import main
+    band = ["run", str(VHF), "-p", "ifamp.out", "--band", "10.6MHz:10.8MHz", "--combine"]
+    assert main(band) == 0
+    out = capsys.readouterr().out
+    assert "added in power" in out and "(5)" in out
+    assert main(band + ["--phase", "coherent"]) == 0
+    out = capsys.readouterr().out
+    assert "added with phase" in out and "-44.76" in out
+    assert main(band + ["--phase", "coherent", "--json"]) == 0
+    (x,) = json.loads(capsys.readouterr().out)["lines"]["ifamp.out"]
+    assert x["power_dbm"] == pytest.approx(-44.76, abs=0.02)
+
+
+def test_viewer_sends_shared_lines():
+    from hetsim.desktop.tracks import shared_text
+    from hetsim.netlist import from_dict
+    from hetsim.viewer import ViewerModel
+    import yaml
+    d = yaml.safe_load(VHF.read_text())
+    d["settings"]["coherent"] = True
+    m = ViewerModel.from_circuit(*from_dict(d))
+    r = m.simulate({"probe": "ifamp.out", "solver": "tone", "min_dbm": -200, "params": {}})
+    (x,) = [x for x in r["lines"] if abs(x["f"] - 10.7e6) < 1]
+    assert x["n"] == 5 and x["phased"] and x["p"] == pytest.approx(-44.76, abs=0.02)
+    assert shared_text(r, 10.7e6) == "with 4 more on this frequency: -44.76 dBm together, with phase"
+    assert shared_text(r, 1.234e6) is None
+    assert shared_text(None, 1.0) is None

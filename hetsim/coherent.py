@@ -202,4 +202,6 @@ def simulate_coherent(circuit, st):
             f"did not converge in {st.max_iter} rounds. {settle_hint(circuit)}")
     from .circuit import settle_warnings
     settle_warnings(circuit, warnings, lambda port: len(incident[port]) > 0)
+    for sp in (*incident.values(), *outgoing.values()):    # their phases are the waves' own
+        sp.phased = True
     return Result(circuit, incident, outgoing, it, converged, warnings, st)

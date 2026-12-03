@@ -23,7 +23,7 @@ In priority order:
 
 ### Tone solvers
 
-- **Different products on one frequency aren't summed.** They stay separate and labelled, even in the coherent solver. Use the time-domain solver for image against wanted in one bin.
+- **Products on one frequency are summed only on request.** The table lists them separately; `--combine` adds them per frequency (as phasors in the coherent solver, in power otherwise). The budget, `responses` and the optimiser still work per product.
 - **The power solver adds in power.** That gives the average of any ripple, and reads optimistic on IM from several stages. The coherent solver and the budget's cascade don't have this problem.
 - **The two prune differently.** The power solver drops products below the floor as it goes, so the coherent solver can list more tones.
 - **Two-tone nonlinearity.** It uses the strongest `im_max_tones` tones (default 24) and has no triple beats. The time-domain solver has both.

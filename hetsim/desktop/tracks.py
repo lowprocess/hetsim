@@ -126,6 +126,15 @@ def rbw_trace(x0: float, x1: float, n: int, lines: list[tuple[float, float]], rb
         return np.where(mw > 0, 10 * np.log10(np.maximum(mw, 1e-300)), -400.0)
 
 
+def shared_text(data: dict | None, f: float) -> str | None:
+    """'with 4 more on this frequency: -44.76 dBm together, with phase' for a tone that shares its frequency."""
+    for x in (data or {}).get("lines") or []:
+        if abs(x["f"] - f) <= 1e-9 * max(f, 1.0):
+            return (f"with {x['n'] - 1} more on this frequency: {x['p']:.2f} dBm together, "
+                    + ("with phase" if x["phased"] else "in power"))
+    return None
+
+
 def noise_at(noise: dict, f) -> np.ndarray:
     """The thermal floor in dBm/Hz at f: interpolated in dB between the points worked out, held beyond the ends."""
     return np.interp(f, noise["f"], noise["dbm_hz"])

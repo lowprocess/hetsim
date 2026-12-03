@@ -979,6 +979,9 @@ class ViewerModel:
             fund = fundamental_test(c)
             out["tone"] = [{"f": t.freq, "p": t.power_dbm, "label": t.label, "order": t.order, "fund": fund(t.vec)}
                            for t in tone_spec if t.power_dbm >= min_dbm]
+            # products sharing a frequency: what they come to together (with their phases, when coherent)
+            out["lines"] = [{"f": x.freq, "p": round(x.power_dbm, 3), "n": len(x.tones), "phased": x.phased}
+                            for x in tone_spec.combined() if len(x.tones) > 1 and x.peak_dbm >= min_dbm]
             warn = tone_result.warning_text()
             if req.get("noise"):   # the thermal floor under the spectrum: every block's noise traced to the probe
                 band = req.get("noise_band")

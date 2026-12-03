@@ -7,6 +7,8 @@ land on the same frequency stay separate (and labelled), while the same
 product reached by two paths merges by power sum, or as phasors under coherent_mode().
 
 A tone also carries its phase: the wave is cos(2*pi*f*t + phase). The power solver ignores it.
+A spectrum from the coherent solver is `phased`: its phases are the waves' own, so combined() can add
+different products on one frequency as phasors, as an analyser's bin or the time-domain solver does.
 
 Signals are real, so frequencies are kept positive: a product computed as
 negative is flipped (vector negated). Products at DC are dropped.
@@ -167,6 +169,26 @@ class Tone:
         return f"Tone({self.label}, {fmt_freq(self.freq)}, {self.power_dbm:.2f} dBm)"
 
 
+@dataclass(frozen=True)
+class Line:
+    """Everything on one frequency. power_dbm is what is there: the products added as phasors when the
+    spectrum is phased, else in power. power_sum_dbm is their sum in power (the average over their relative
+    phase), peak_dbm the most they could reach (all in phase)."""
+    freq: float
+    power_dbm: float
+    power_sum_dbm: float
+    peak_dbm: float
+    tones: tuple            # the products, strongest first
+    phased: bool
+
+    @property
+    def label(self) -> str:
+        return " | ".join(t.label for t in self.tones)
+
+    def __repr__(self) -> str:
+        return f"Line({fmt_freq(self.freq)}, {self.power_dbm:.2f} dBm, {len(self.tones)} products)"
+
+
 def canon(v: Vec, f: float, scale: float | None = None):
     """Make a product real-positive. Returns (vec, freq) or None for DC."""
     s = abs(scale) if scale else abs(f)
@@ -180,10 +202,11 @@ def canon(v: Vec, f: float, scale: float | None = None):
 class Spectrum:
     """A set of tones keyed by mixing vector. Power stored in mW internally."""
 
-    __slots__ = ("_t",)
+    __slots__ = ("_t", "phased")
 
     def __init__(self, tones: Iterable[Tone] = ()):
         self._t: dict[Vec, list] = {}
+        self.phased = False     # phases are the waves' own (the coherent solver)
         for t in tones:
             self.add(t.vec, t.freq, t.power_dbm, phase=t.phase)
 
@@ -247,6 +270,7 @@ class Spectrum:
     def copy(self) -> "Spectrum":
         s = Spectrum()
         s._t = {v: list(e) for v, e in self._t.items()}
+        s.phased = self.phased
         return s
 
     # -- queries -----------------------------------------------------------
@@ -283,6 +307,7 @@ class Spectrum:
         s = Spectrum()
         s._t = {v: list(e) for v, e in self._t.items()
                 if (fmin is None or e[0] >= fmin) and (fmax is None or e[0] <= fmax)}
+        s.phased = self.phased
         return s
 
     def total_dbm(self, fmin: float | None = None, fmax: float | None = None) -> float:
@@ -295,11 +320,38 @@ class Spectrum:
     def involving(self, symbol: str) -> "Spectrum":
         s = Spectrum()
         s._t = {v: list(e) for v, e in self._t.items() if vec_coeff(v, symbol)}
+        s.phased = self.phased
         return s
 
+    def combined(self, fmin=None, fmax=None, rel_tol: float = 1e-9) -> list[Line]:
+        """One Line per frequency, in frequency order: different products that land on the same frequency
+        (within rel_tol) together. Phased spectra add them with their phases; others in power."""
+        out, group = [], []
+
+        def close():
+            if not group:
+                return
+            ts = sorted(group, key=lambda t: -t.power_dbm)
+            amps = [math.sqrt(dbm_to_mw(t.power_dbm)) for t in ts]
+            psum = mw_to_dbm(sum(a * a for a in amps))
+            peak = mw_to_dbm(sum(amps) ** 2)
+            here = mw_to_dbm(abs(sum(cmath.rect(a, t.phase) for a, t in zip(amps, ts))) ** 2) if self.phased else psum
+            out.append(Line(ts[0].freq, here, psum, peak, tuple(ts), self.phased))
+
+        for t in self.band(fmin, fmax):
+            if group and abs(t.freq - group[0].freq) > rel_tol * max(t.freq, 1.0):
+                close()
+                group = []
+            group.append(t)
+        close()
+        return out
+
     def table(self, fmin=None, fmax=None, min_dbm: float = -math.inf, ref=None,
-              limit: int | None = None, sort: str = "freq") -> str:
-        """Human-readable table. `ref` (label/vec) adds a dBc column relative to that tone."""
+              limit: int | None = None, sort: str = "freq", combine: bool = False) -> str:
+        """Human-readable table. `ref` (label/vec) adds a dBc column relative to that tone. `combine`: one
+        row per frequency (combined()), with the products on it."""
+        if combine:
+            return self._line_table(fmin, fmax, min_dbm, ref, limit, sort)
         tones = [t for t in self.band(fmin, fmax) if t.power_dbm >= min_dbm]
         if sort == "power":
             tones.sort(key=lambda t: -t.power_dbm)
@@ -314,6 +366,26 @@ class Spectrum:
                 row += f"  {t.power_dbm - ref_p:8.2f}"
             lines.append(row + f"  {t.order:3d}  {t.label}")
         return "\n".join(lines)
+
+    def _line_table(self, fmin, fmax, min_dbm, ref, limit, sort) -> str:
+        lines = [x for x in self.combined(fmin, fmax) if x.power_dbm >= min_dbm]
+        if sort == "power":
+            lines.sort(key=lambda x: -x.power_dbm)
+        if limit:
+            lines = lines[:limit]
+        ref_p = self.power(ref) if ref is not None else None
+        how = "with phase" if self.phased else "in power"
+        out = [f"{'frequency':>16}  {'dBm':>9}" + (f"  {'dBc':>8}" if ref_p is not None else "")
+               + f"  {'in power':>9}  {'in phase':>9}  products (several on one frequency: added {how})"]
+        for x in lines:
+            row = f"{fmt_freq(x.freq, 9):>16}  {x.power_dbm:9.2f}"
+            if ref_p is not None:
+                row += f"  {x.power_dbm - ref_p:8.2f}"
+            many = len(x.tones) > 1
+            row += (f"  {x.power_sum_dbm:9.2f}  {x.peak_dbm:9.2f}" if many else f"  {'':>9}  {'':>9}")
+            names = [t.label for t in x.tones]
+            out.append(row + "  " + " | ".join(names[:4]) + (f" | ... ({len(names)})" if len(names) > 4 else ""))
+        return "\n".join(out)
 
     def to_records(self) -> list[dict]:
         return [{"freq": t.freq, "power_dbm": t.power_dbm, "label": t.label, "order": t.order}

@@ -469,14 +469,18 @@ class TDSpectrum:
             rows = rows[:limit]
         head = f"{'frequency':>16}  {'TD dBm':>9}"
         if self.tone is not None:
-            head += f"  {'tone dBm':>9}  {'diff':>6}  products (tone solver)"
+            head += f"  {'tone dBm':>9}  {'diff':>6}  products (tone solver" + \
+                (", with phase)" if self.tone.phased else ", in power)")
         lines = [head]
         for f, p in rows:
             line = f"{fmt_freq(f, 9):>16}  {p:9.2f}"
             if self.tone is not None:
                 ts = self.products_at(f)
                 if ts:
-                    pt = 10 * math.log10(sum(10 ** (t.power_dbm / 10) for t in ts))
+                    # one bin: the coherent solver's products add as the FFT adds them, with their phases
+                    bin_ = self.tone.band(f - self.df / 2, f + self.df / 2)
+                    bin_.phased = self.tone.phased
+                    pt = 10 * math.log10(sum(10 ** (x.power_dbm / 10) for x in bin_.combined(rel_tol=1.0)))
                     names = " | ".join(t.label for t in ts[:4]) + (" | ..." if len(ts) > 4 else "")
                     line += f"  {pt:9.2f}  {p - pt:6.2f}  {names}"
                 else:

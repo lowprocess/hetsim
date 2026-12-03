@@ -50,7 +50,9 @@ All RF blocks take `vswr`; `Filter` also takes `vswr="reactive"`, which derives 
 | `TDResult.waveform(ref)`, `incident_waveform(ref)` | Sampled waveforms |
 | `TDResult.spectrum(ref)`, `incident_spectrum(ref)` | `TDSpectrum` from the FFT |
 | `Spectrum.band(fmin, fmax)`, `total_dbm(fmin, fmax)`, `power(label)`, `strongest(n)` | Queries |
-| `Spectrum.table(...)` | A text table |
+| `Spectrum.combined(fmin, fmax)` | One `Line` per frequency: `power_dbm` (phasor sum when `phased`, else power sum), `power_sum_dbm`, `peak_dbm` (all in phase), `tones`, `label` |
+| `Spectrum.phased` | True for the coherent solver's spectra, whose tone phases are real |
+| `Spectrum.table(..., combine=False)` | A text table; `combine=True` gives one row per frequency |
 | `Result.plls`, `TDResult.plls` | `{VCO name: PLL}` for the loops in the circuit |
 | `PLL.locked`, `freq`, `n`, `f_pd`, `bandwidth`, `phase_margin`, `vtune` | Where a loop locks and how stable it is |
 | `PLL.v_pump`, `pump_share`, `compliance` | The charge pump's output voltage where the loop sits, and the up and down pumps' shares of their current there |

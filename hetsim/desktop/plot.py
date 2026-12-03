@@ -16,7 +16,7 @@ from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from . import theme
-from .tracks import interp_track, noise_at, rbw_trace, step_at
+from .tracks import interp_track, noise_at, rbw_trace, shared_text, step_at
 
 
 @dataclass
@@ -375,6 +375,9 @@ class SpectrumPlot(QWidget):
             who = "tone solver"
         rows = [f"<b>{fmt_f(p['f'], 9)} · {p['p']:.2f} dBm</b>", f"<span style='color:gray'>{who}</span>"]
         rows += [str(x) for x in p["labels"][:6]]
+        shared = shared_text(self.s.data, p["f"]) if p["kind"] == "tone" else None
+        if shared:
+            rows.append(f"<span style='color:gray'>{shared}</span>")
         if p.get("fund") or (p.get("pr") or {}).get("fund"):
             rows.append("<span style='color:gray'>fundamental mixer product</span>")
         if p["kind"] == "td" and not p["labels"]:

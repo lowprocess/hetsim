@@ -35,6 +35,12 @@ def main(argv=None):
     r.add_argument("--ref", help="product label to express levels in dBc against, e.g. 'LO - RF'")
     r.add_argument("--sort", choices=["freq", "power"], default="freq")
     r.add_argument("--limit", type=int)
+    r.add_argument("--combine", action="store_true",
+                   help="one row per frequency: products that land together added (with their phases in the "
+                        "coherent solver; see settings: coherent)")
+    r.add_argument("--phase", choices=["auto", "coherent", "power"],
+                   help="tone solver: coherent tracks phase, power adds in power, auto picks coherent when "
+                        "something reflects (default: the netlist's settings: coherent)")
     r.add_argument("--json", action="store_true")
     r.add_argument("--plot", help="save a spectrum plot (png/svg/pdf) of the first port")
     r.add_argument("--sweep", action="store_true",
@@ -185,6 +191,9 @@ def main(argv=None):
     if a.cmd == "pll":
         return _run_pll(a, circuit)
 
+    if a.cmd == "run" and a.phase:
+        st.coherent = {"auto": None, "coherent": True, "power": False}[a.phase]
+
     if a.cmd == "run" and a.solver == "td":
         return _run_td(a, circuit, st)
 
@@ -195,6 +204,12 @@ def main(argv=None):
         if a.json:
             out = {p: (res.incident(p) if a.incident else res[p]).band(fmin, fmax).to_records() for p in a.port}
             doc = {"converged": res.converged, "warnings": res.warnings, "ports": out}
+            if a.combine:
+                doc["lines"] = {p: [{"freq": x.freq, "power_dbm": x.power_dbm, "power_sum_dbm": x.power_sum_dbm,
+                                     "peak_dbm": x.peak_dbm, "phased": x.phased,
+                                     "products": [t.label for t in x.tones]}
+                                    for x in (res.incident(p) if a.incident else res[p]).combined(fmin, fmax)]
+                                for p in a.port}
             if sw:
                 doc["sweep"] = {p: [{"product": s.label, "fmin": s.fmin, "fmax": s.fmax, "max_dbm": s.p_max,
                                      "worst_at": sw.steps[s.i_max]}
@@ -206,7 +221,7 @@ def main(argv=None):
             for p in a.port:
                 spec = res.incident(p) if a.incident else res[p]
                 print(f"== {'arriving at' if a.incident else 'leaving'} {p}")
-                print(spec.table(fmin, fmax, a.min_dbm, a.ref, a.limit, a.sort))
+                print(spec.table(fmin, fmax, a.min_dbm, a.ref, a.limit, a.sort, combine=a.combine))
                 print()
                 if sw:
                     print(f"== over the band sweep ({len(sw.steps)} steps): {sw.step_text(0)} to "
