@@ -36,10 +36,10 @@ CHOICES = {
     "sideband": ["upper", "lower"],
     "mode": ["pfd", "mixer"],
 }
-BOOLS = {"harmonics", "resistor_noise"}
+BOOLS = {"harmonics", "resistor_noise", "dither"}
 SKIP = {"file", "tones", "freq", "power", "name", "phase", "harmonics_dbc",
         "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r1"}   # a loop filter's components: edit them in the netlist
-INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus"}
+INTS = {"order", "max_order", "bits", "n", "max_harmonic", "sd_order", "modulus", "seed"}
 UNITS = {"vswr": ":1", "delay_ns": "ns", "length_m": "m", "velocity_factor": "", "v0": "V", "icp_ma": "mA",
          "kd": "V/rad", "leakage_na": "nA", "noise_floor_dbc_hz": "dBc/Hz", "pole_ratio": "", "duty": "",
          "pulse_width_ps": "ps", "n": "", "mismatch_pct": "%", "on_time_ns": "ns", "dead_zone_ps": "ps", "headroom_v": "V",
@@ -86,7 +86,7 @@ RANGES = {
     "floor_dbc_hz": (-180, -120, 0.5, -155),
     "duty": (0.05, 0.95, 0.01, 0.5), "max_harmonic": (1, 100, 1, 5), "slope_db": (0, 10, 0.1, 0),
     "pulse_width_ps": (1, 100000, 1, 100),
-    "sd_order": (1, 3, 1, 3), "modulus": (2, 65536, 1, 1000), "mismatch_pct": (0, 30, 0.1, 5),
+    "sd_order": (1, 3, 1, 3), "modulus": (2, 65536, 1, 1000), "seed": (0, 65535, 1, 1), "mismatch_pct": (0, 30, 0.1, 5),
     "on_time_ns": (0, 10, 0.05, 2), "dead_zone_ps": (0, 1000, 1, 50), "headroom_v": (0, 2, 0.01, 0.3),
 }
 ISO = (0, 100, 0.5, 40)

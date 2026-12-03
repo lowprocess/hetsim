@@ -5,7 +5,8 @@
 #   python -m hetsim run examples/pll_fractional_n.yaml -p split.a --min-dbm -130 --band 2.40GHz:2.43GHz
 #   python -m hetsim view examples/pll_fractional_n.yaml               # try sd_order, mismatch_pct and dead_zone_ps
 # 5/16 repeats every 32 cycles, so it shows as lines. A fraction such as 48.2517 runs for thousands of
-# cycles and shows as noise instead (examples/pll_example.py prints both).
+# cycles and shows as noise instead (examples/pll_example.py prints both). On ndiv, modulus: 65536 with
+# seed: 1, or with dither: true, breaks the short pattern up the same way.
 name: fractional-N synthesiser
 blocks:
   ref:

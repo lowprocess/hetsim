@@ -1415,3 +1415,56 @@ def test_feedback_loss_in_the_viewer_and_the_command_line(capsys, tmp_path):
     f.write_text(yaml.safe_dump(to_dict(c)))
     assert main(["pll", str(f), "--from", "1.03GHz"]) == 0
     assert "spell(s) with the feedback below pfd's sensitivity" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- the modulator's seed and dither
+def test_modulator_period_seed_and_dither():
+    # the period found is the pattern's own: 1/4 in a modulus of 1000 is still 1/4 to an unseeded accumulator
+    assert len(modulator_sequence(Fraction(1, 4), 3, modulus=1000)[0]) == 8
+    assert np.array_equal(modulator_sequence(Fraction(1, 4), 3, modulus=1000)[0], modulator_sequence(Fraction(1, 4), 3)[0])
+    # an odd seed in the first accumulator, in a modulus larger than the fraction needs, makes it long
+    e, repeats = modulator_sequence(Fraction(1, 4), 3, modulus=1000, seed=1)
+    assert repeats and len(e) == 2000 and abs(e.mean()) < 0.01
+    assert not modulator_sequence(Fraction(1, 4), 3, modulus=1 << 16, seed=1)[1]       # too long: noise
+    assert len(modulator_sequence(Fraction(1, 4), 3, modulus=1000, seed=[0, 1])[0]) == 1000   # one for each stage
+    # dither: no pattern at all, the same fraction on average, and the error still bounded
+    e, repeats = modulator_sequence(Fraction(1, 4), 3, modulus=1 << 16, dither=True)
+    assert not repeats and len(e) == 65536 and abs(e.mean()) < 0.05 and np.ptp(e) < 2 ** 3 + 1
+    assert np.array_equal(e, modulator_sequence(Fraction(1, 4), 3, modulus=1 << 16, dither=True)[0])   # every time
+    for bad in (dict(seed=4), dict(seed=-1), dict(seed=[0, 0, 0, 1])):
+        with pytest.raises(ValueError, match="seed must be"):
+            modulator_sequence(Fraction(1, 4), 3, **bad)
+
+
+def test_seed_and_dither_turn_a_short_patterns_spurs_into_noise():
+    def loop(**kw):
+        c = frac_synth("1107.25", 3, noise=False)
+        c.replace("ndiv", Divider(n="1107.25", sd_order=3, **kw))
+        return c.pll("vco")
+
+    def worst(p):
+        return max((d for f, d in p.spurs() if f < 0.999 * p.f_pd), default=None)
+    plain, seeded, long_, dithered = loop(), loop(modulus=1000, seed=1), loop(modulus=1 << 16, seed=1), \
+        loop(modulus=1 << 16, dither=True)
+    assert "repeating every 8 cycles" in plain.modulator
+    assert "of modulus 1000, seeded 1, repeating every 2000 cycles" in seeded.modulator
+    assert worst(seeded) < worst(plain) - 10                       # its lines are weaker and closer together
+    assert worst(long_) is None and "modulator" in long_.noise     # too long to be lines: noise
+    assert "dithered, not repeating" in dithered.modulator and worst(dithered) is None
+    assert dithered.freq == pytest.approx(plain.freq)               # the fraction is exact
+    # a dither of one step of 4 is coarse: inside the loop it is white, and far above the shaped noise of a fine one
+    coarse = loop(dither=True)
+    assert coarse.phase_noise(100, "modulator") > dithered.phase_noise(100, "modulator") + 60
+    for bad in (dict(seed=1), dict(dither=True)):
+        with pytest.raises(ValueError, match="need a modulator"):
+            Divider(n="1107.25", **bad)
+    with pytest.raises(ValueError, match="from 0 to 3"):
+        Divider(n="1107.25", sd_order=3, seed=4)
+    # the netlist keeps them, and the viewers offer them
+    from hetsim.viewer import ViewerModel, describe
+    c = frac_synth("1107.25", 3)
+    c.replace("ndiv", Divider(n="1107.25", sd_order=3, modulus=1000, seed=1, dither=True))
+    d = to_dict(c)["blocks"]["ndiv"]
+    assert (d["seed"], d["dither"], d["modulus"]) == (1, True, 1000)
+    g = {x["block"]: {p["path"]: p for p in x["params"]} for x in describe(ViewerModel.from_circuit(c).base)}["ndiv"]
+    assert g["dither"]["kind"] == "bool" and g["seed"]["kind"] == "int" and g["seed"]["value"] == 1

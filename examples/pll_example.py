@@ -92,6 +92,22 @@ def across_the_band():
               f"{fmt_freq(p.bandwidth, 3):>10}  {p.phase_margin:>5.0f}°  {p.spurs()[0][1]:>12.1f} dBc  {lock:>16}")
 
 
+def seeds_and_dither():
+    print("\nA simple fraction, 48.3125 x 50 MHz (5/16), MASH 1-1-1: a seed or dither breaks up its short pattern.")
+    print(f"{'divider':>34}  {'pattern':>27}  {'worst fractional spur':>26}  {'noise at 10 kHz':>16}  {'rms phase':>9}")
+    for label, kw in (("as it is", {}), ("modulus 4096, seed 1", dict(modulus=4096, seed=1)),
+                      ("modulus 65536, seed 1", dict(modulus=1 << 16, seed=1)),
+                      ("dither, modulus 16", dict(dither=True)),
+                      ("dither, modulus 65536", dict(modulus=1 << 16, dither=True))):
+        c = fractional_n(n="48.3125", order=3)
+        c.replace("ndiv", Divider(n="48.3125", sd_order=3, **kw))
+        p = c.pll("vco")
+        frac = sorted((x for x in p.spurs() if x[0] < 0.999 * p.f_pd), key=lambda x: -x[1])
+        spur = f"{frac[0][1]:.1f} dBc at {fmt_freq(frac[0][0], 4)}" if frac else "none"
+        pattern = p.modulator.split(", ")[-1]
+        print(f"{label:>34}  {pattern:>27}  {spur:>26}  {p.phase_noise(1e4):>9.1f} dBc/Hz  {p.integrated_noise()[0]:>8.2f}°")
+
+
 def main():
     c = synthesiser()
     r = c.simulate()
@@ -118,6 +134,7 @@ def main():
 
     across_the_band()
     fractional()
+    seeds_and_dither()
 
     try:
         import matplotlib

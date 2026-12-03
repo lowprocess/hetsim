@@ -419,7 +419,7 @@ print(pll.transient(start="98.7MHz").lock_time())
 | `vco` | ports `tune`, `out`. One tone at `f0` + `kvco` × tuning voltage, kept inside `fmin`–`fmax`; `power_dbm`, `harmonics_dbc`, free-running `phase_noise`. A tone arriving at `tune` frequency-modulates it, with Bessel sidebands, so a source wired there makes FM |
 | `phase_detector` | ports `ref`, `fb`, `out`. `mode: pfd` is a phase-frequency detector with a charge pump (`icp_ma`), which locks from any offset; `mode: mixer` is a multiplier of `kd` volts per radian, which only pulls in from nearby. `leakage_na` makes the reference spurs, and `noise_floor_dbc_hz` is the 1 Hz-normalised floor from a synthesiser chip's data sheet. `mismatch_pct`, `on_time_ns` and `dead_zone_ps` make the pump a real one, and `compliance_v` with `headroom_v` limits its output voltage. `sensitivity_dbm` is the weakest feedback it counts, for the lock transient |
 | `loop_filter` | An integrator, a zero and `order` − 1 further poles, order 1 to 4. Either designed for its loop from `bw` (open-loop bandwidth) and `phase_margin_deg`, or a real passive network from `c1, r2, c2, r3, c3, r4, c4` (`'4.7nF'`, `'1.2k'`), with `r1` for an active one. `pole_ratio` (0.3) spaces a designed filter's extra poles, and `resistor_noise: false` leaves its resistors' thermal noise out |
-| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N |
+| `divider` | The strongest input tone at 1/`n` of its frequency: `power_dbm`, `duty` and `max_harmonic` shape the square wave. A fractional `n` is a fractional-N divider, and `sd_order` (1, 2 or 3) the modulator that makes the fraction, with its `modulus`, `seed` and `dither`. `floor_dbc_hz` is the phase-noise floor of its output, which a loop it sits in multiplies by N |
 | `multiplier` | The strongest input tone at `n` times its frequency: `conversion_loss_db` or a fixed `power_dbm`, and `rejection_db` for the other harmonics |
 | `comb` | Every harmonic up to `max_harmonic`: `power_dbm`, `slope_db` per line, and `pulse_width_ps` for a sin(x)/x envelope. Follow it with a bandpass to pick a line |
 
@@ -552,6 +552,26 @@ ripple does, so its spurs come out of all three solvers, labelled as fractions o
   (2π)² / (12·f_pd) · (2·sin(π·f / f_pd))^(2·(order − 1)) within 2 dB. The 24 lines that reach the VCO
   most strongly are still listed as spurs.
 - `modulus` sets the accumulators' size. The default is the fraction's own denominator.
+- `seed` is what the accumulators hold at the start: one number for the first, or a list with one
+  for each. With a modulus larger than the fraction needs, an odd seed in the first lengthens the
+  pattern, and its lines get weaker and closer together. A larger modulus alone doesn't: unseeded,
+  1/4 is the same eight-cycle pattern in a modulus of 4 or 4096.
+- `dither: true` adds a random least significant bit to the first accumulator's input each cycle,
+  first-differenced so that the fraction stays exact. The pattern no longer repeats and its lines
+  become noise. The dither is one step of the modulus, so it wants a large one: in a modulus of 16 it
+  is white noise of a sixteenth of a cycle, far above the modulator's own inside the loop.
+- A pattern that repeats within 32768 cycles is lines; a longer one, or one that doesn't repeat, is
+  noise alone.
+
+For 48.3125 × 50 MHz (5/16) with MASH 1-1-1, from `examples/pll_example.py`:
+
+| Divider | Pattern | Worst fractional spur | Noise at 10 kHz | rms phase |
+|---|---|---|---|---|
+| as it is | 32 cycles | −78.9 dBc at 3.125 MHz | −111.4 dBc/Hz | 0.17° |
+| modulus 4096, seed 1 | 8192 cycles | −92.8 dBc at 604.2 kHz | −111.4 dBc/Hz | 0.17° |
+| modulus 65536, seed 1 | not repeating | none | −111.4 dBc/Hz | 0.17° |
+| dither, modulus 16 | not repeating | none | −98.9 dBc/Hz | 1.21° |
+| dither, modulus 65536 | not repeating | none | −111.4 dBc/Hz | 0.17° |
 - Without `sd_order` the fraction is ideal: the average frequency, and nothing else.
 
 **A real charge pump.** Three parameters of `phase_detector` (in `pfd` mode) take it away from the ideal:
@@ -741,8 +761,7 @@ and a `divider` makes a prescaled or half-rate LO. These three take the stronges
 their carrier, and they limit: other tones near it count as its phase modulation and scale with it,
 a pair of sidebands in full and a lone one by half on each side.
 
-**What isn't modelled:** modulator dither and seeds (every
-accumulator starts at zero), a fractional divider with another divider or a mixer between it and the
+**What isn't modelled:** a fractional divider with another divider or a mixer between it and the
 detector, and noise above half the comparison frequency folding back into the loop. The lock
 transient is averaged over comparison cycles, so it is smoother than a real one in a loop wider
 than a tenth of the comparison frequency. An unlocked loop's beat note isn't put on the spectrum; the

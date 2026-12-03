@@ -42,13 +42,23 @@ MAX_CYCLES = 1 << 16      # comparison cycles simulated when the pattern doesn't
 MAX_LINES = 24            # strongest lines kept as spurs; the rest count as noise
 
 
-def modulator_sequence(frac, order: int = 1, modulus: int | None = None) -> tuple[np.ndarray, bool]:
+DITHER_SEED = 20260301    # the dither's random bits: fixed, so a result is the same every time
+
+
+def modulator_sequence(frac, order: int = 1, modulus: int | None = None, seed=0,
+                       dither: bool = False) -> tuple[np.ndarray, bool]:
     """Timing error of a fractional-N divider's output edges, in cycles of its input, for a MASH
-    modulator of `order` (1, 2 or 3) with all accumulators starting at zero.
+    modulator of `order` (1, 2 or 3).
 
     frac is the fractional part of the divide ratio; modulus the accumulators' size (default: the
-    fraction's own denominator). Returns (error, repeats): one whole period of the pattern when it
-    repeats within MAX_CYCLES, else that many cycles of it.
+    fraction's own denominator). seed is what the accumulators hold at the start: one number for the
+    first, or one for each. An odd seed in the first, with a modulus larger than the fraction needs, is
+    the usual way to lengthen the pattern. dither adds a random least significant bit to the first
+    accumulator's input each cycle, first-differenced so that it adds nothing on average and the fraction
+    stays exact: the pattern no longer repeats, and its lines become noise.
+
+    Returns (error, repeats): one whole period of the pattern when it repeats within MAX_CYCLES, else
+    that many cycles of it.
     """
     if order not in (1, 2, 3):
         raise ValueError(f"modulator order is 1, 2 or 3, not {order!r}")
@@ -61,28 +71,41 @@ def modulator_sequence(frac, order: int = 1, modulus: int | None = None) -> tupl
         if scaled.denominator != 1:
             raise ValueError(f"a modulus of {m_} can't make a fraction of {frac}")
         f_ = int(scaled)
-    if f_ == 0:
+    seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed]
+    seeds = [int(x) for x in seeds] + [0] * (order - len(seeds))
+    if len(seeds) > order or any(not 0 <= x < m_ for x in seeds):
+        raise ValueError(f"seed must be up to {order} whole number(s) from 0 to {m_ - 1}, not {seed!r}")
+    if f_ == 0 and not dither:
         return np.zeros(1), True
-    spans = (m_,) if order == 1 else (m_, 2 * m_, 4 * m_)
-    repeats = 3 * spans[-1] <= 4 * MAX_CYCLES
-    total = 3 * spans[-1] if repeats else MAX_CYCLES + 8
-    j = np.arange(1, total + 1, dtype=np.int64)
-    acc = f_ * j                                   # stage 1 takes the fraction
-    y = np.diff(acc // m_, prepend=0)              # its carries
+    total = 2 * MAX_CYCLES + 16
+    step = np.full(total, f_, dtype=np.int64)
+    if dither:
+        bits = np.random.default_rng(DITHER_SEED).integers(0, 2, total + 1)
+        step = step + np.diff(bits)                # +-1 LSB, telescoping: no change to the average
+    acc = seeds[0] + np.cumsum(step)               # stage 1 takes the fraction
+    y = np.diff(acc // m_, prepend=seeds[0] // m_)  # its carries
     residue = acc % m_
+    state = [residue]
     for stage in range(2, order + 1):              # each further stage takes the residue of the one before
-        acc = np.cumsum(residue)
+        acc = seeds[stage - 1] + np.cumsum(residue)
         carry = np.diff(acc // m_, prepend=0)
         residue = acc % m_
+        state.append(residue)
         for _ in range(stage - 1):                 # ...and its carries are differenced once per stage ahead of it
             carry = np.diff(carry, prepend=0)
         y = y + carry
     e = np.cumsum(m_ * y - f_) / m_                # edges late by this many input cycles
-    if repeats:
-        for p in spans:
-            if np.array_equal(y[p:2 * p], y[2 * p:3 * p]):
-                return e[p:2 * p].astype(float), True
-    return e[8:8 + MAX_CYCLES].astype(float), False
+    j0 = 8                                         # past the start, where the differencing settles
+    if not dither:
+        st = np.vstack(state)
+        # the accumulators come back to where they were: a period. One longer than half of MAX_CYCLES has lines so
+        # close together that they are noise, and is taken as that
+        back = np.nonzero(np.all(st[:, j0 + 1:j0 + 1 + MAX_CYCLES // 2] == st[:, [j0]], axis=0))[0]
+        if len(back):
+            p = int(back[0]) + 1
+            i = p * -(-j0 // p)                    # a whole number of periods in, so it starts where the pattern does
+            return e[i:i + p].astype(float), True
+    return e[j0:j0 + MAX_CYCLES].astype(float), False
 
 
 @dataclass

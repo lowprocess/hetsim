@@ -760,8 +760,12 @@ class Divider(_PhaseScaler):
         sd_order       the sigma-delta modulator that makes the fraction: 1 for a plain accumulator,
                        2 or 3 for MASH 1-1 and 1-1-1. In a loop this gives the divider its spurs and
                        noise (see hetsim.fracn). Without it the fraction is ideal: the average alone
-        modulus        the accumulators' size (default: the fraction's own denominator). A larger one,
-                       holding the same fraction, makes the pattern longer and so more like noise
+        modulus        the accumulators' size (default: the fraction's own denominator)
+        seed           what the accumulators hold at the start: one number for the first, or a list, one
+                       for each. With a modulus larger than the fraction needs, an odd seed in the first
+                       makes the pattern longer, and its spurs weaker and closer together
+        dither         true: a random least significant bit on the first accumulator's input each cycle,
+                       zero on average. The pattern no longer repeats, and its spurs become noise
         power_dbm      output level of the fundamental
         duty           duty cycle of the output: 0.5 has odd harmonics only
         max_harmonic   highest output harmonic generated; 1 gives a sine
@@ -774,10 +778,10 @@ class Divider(_PhaseScaler):
     same offset, 20 log(n) lower.
     """
 
-    def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, sd_order=None, modulus=None, floor_dbc_hz=None,
-                 vswr=None):
+    def __init__(self, n=2, power_dbm=0.0, duty=0.5, max_harmonic=5, sd_order=None, modulus=None, seed=None,
+                 dither=False, floor_dbc_hz=None, vswr=None):
         super().__init__(n=n, power_dbm=power_dbm, duty=duty, max_harmonic=max_harmonic, sd_order=sd_order,
-                         modulus=modulus, floor_dbc_hz=floor_dbc_hz, vswr=vswr)
+                         modulus=modulus, seed=seed, dither=dither, floor_dbc_hz=floor_dbc_hz, vswr=vswr)
         self.floor = parse_db(floor_dbc_hz) if floor_dbc_hz is not None else None
         try:
             self.n = Fraction(str(n)).limit_denominator(1 << 20)
@@ -798,16 +802,25 @@ class Divider(_PhaseScaler):
         self.modulus = _whole(modulus, "modulus", 2) if modulus is not None else None
         if self.modulus is not None and ((self.n % 1) * self.modulus).denominator != 1:
             raise ValueError(f"a modulus of {self.modulus} can't make the fraction {self.n % 1} of n = {n}")
+        self.seed = tuple(int(x) for x in seed) if isinstance(seed, (list, tuple)) else (int(seed),) if seed else ()
+        self.dither = bool(dither)
+        if self.seed or self.dither:
+            if self.sd_order is None:
+                raise ValueError("seed and dither need a modulator: give sd_order")
+            m = self.modulus or (self.n % 1).denominator
+            if len(self.seed) > self.sd_order or any(not 0 <= x < m for x in self.seed):
+                raise ValueError(f"seed must be up to {self.sd_order} whole number(s) from 0 to {m - 1}, not {seed!r}")
 
     def timing_error(self):
         """(error in input cycles of each output edge, whether the pattern repeats) from the modulator, or
         None for an integer ratio or an ideal fraction."""
-        if self.sd_order is None or self.n.denominator == 1:
+        if self.sd_order is None or (self.n.denominator == 1 and not self.dither):
             return None
         from ..fracn import modulator_sequence
-        key = (self.n, self.sd_order, self.modulus)
+        key = (self.n, self.sd_order, self.modulus, self.seed, self.dither)
         if getattr(self, "_seq_key", None) != key:
-            self._seq_key, self._seq = key, modulator_sequence(self.n % 1, self.sd_order, self.modulus)
+            self._seq_key, self._seq = key, modulator_sequence(self.n % 1, self.sd_order, self.modulus,
+                                                               list(self.seed) or 0, self.dither)
         return self._seq
 
     def lines(self, carrier_dbm):

@@ -1224,6 +1224,8 @@ def _solve_vco(circuit, name, vco, done, busy) -> PLL | None:
                 f_in = f_pd * float(div.n)
                 pll.modulator = (f"{div.name}: " + {1: "accumulator", 2: "MASH 1-1", 3: "MASH 1-1-1"}[div.sd_order] +
                                  f", fraction {div.n % 1}" + (f" of modulus {div.modulus}" if div.modulus else "") +
+                                 (f", seeded {', '.join(map(str, div.seed))}" if div.seed else "") +
+                                 (", dithered" if div.dither else "") +
                                  (f", repeating every {len(error)} cycles" if repeats else ", not repeating"))
         jitter = 0.0
         for _ in range(3 if pd.dead_zone or m_op else 1):
