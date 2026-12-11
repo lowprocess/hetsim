@@ -11,9 +11,13 @@
 | `lfcn_3000_mask.s2p` | the LFCN-3000+ low-pass, built from its datasheet spec table |
 | `run_sa_dc3g.py` | runs every analysis in this report; writes `results.md` and the three plots |
 | `results.md` | the full generated tables, which this page quotes |
+| `explore_sa_dc3g.py` | the design-options study (low-pass, ADC resolution, input attenuator/LNA, baseband gain); writes `options.md`, two plots and the filter files below |
+| `options.md` | its generated tables |
+| `lfcg_3000_mask.s2p`, `printed_lpf.s2p`, `lfcg_plus_printed.s2p` | the alternative low-passes: LFCG-3000+ mask, a printed stepped-impedance filter computed from its lines, and the two in cascade |
 
 ```
 python examples/sa_dc3g/run_sa_dc3g.py          # about 3 minutes on 4 cores
+python examples/sa_dc3g/explore_sa_dc3g.py      # design options, about 2 minutes
 python -m hetsim budget examples/sa_dc3g/sa_dc3g.yaml examples/sa_dc3g/sa_dc3g_improved.yaml --tone RF --bw 1kHz --offset 1MHz
 python -m hetsim app examples/sa_dc3g/sa_dc3g.yaml   # interactive
 ```
@@ -230,3 +234,163 @@ In order of impact:
    −38 dBc. A digital gain/phase correction per tuning step normally brings that to 60–70 dBc.
 6. **LO1 harmonic filtering**, and a check of the ADL5801's internal 2·LO1 leakage, for the
    2.9 GHz residual.
+
+## Design options
+
+Four follow-up questions, each run in hetsim by `explore_sa_dc3g.py`, starting from the improved chain.
+All the tables are in [`options.md`](options.md). Parts marked *generic* are typical numbers, not a datasheet.
+
+### 1. A harder cut-off low-pass, or a printed one?
+
+The skirt is not what limits this design: stopband depth from 5.8 GHz up to about 25 GHz is. The
+ADL5801 has no image rejection, and with IF1 = 5.8 GHz the image is at 8.6–11.6 GHz. The 3×1, 5×1 and 7×1
+responses of the switching LO sit at 8–26 GHz. A steeper skirt only helps where the 3×1 response
+(input at 11.6 − 3F) or the 2×1 response (5.8 − 2F) lands just above 3 GHz, which happens at tunings of
+2.5–2.85 GHz and around 1.4 GHz.
+
+![low-pass options](opt_lowpass.png)
+
+| filter | loss at 3 GHz | image (8.6–11.6 GHz), worst | IF feedthrough | worst other out-of-band, tuned below 2.4 GHz |
+|---|---|---|---|---|
+| LFCN-3000+ (as built) | 1.2 dB | −15 dBc | −61 dBc | −15 dBc |
+| [LFCG-3000+](https://www.minicircuits.com/pdfs/LFCG-3000+.pdf) | 1.1 dB | −31 dBc | −85 dBc | −27 dBc (5×1/7×1 at 23–26 GHz) |
+| printed stepped impedance, 3.45 GHz design | 0.6 dB | −17 dBc | −82 dBc | −12 dBc (re-entry at 11–13 GHz and above 20 GHz) |
+| **LFCG-3000+ then a printed 5.2 GHz low-pass** | 1.3 dB | **−88 dBc** | **−104 dBc** | −40 dBc (5×1/7×1 through the printed re-entry at 17–19 GHz) |
+
+- **LFCG-3000+** (LTCC, same maker) is the better catalogue part: 50 dB typ at 4.8–7 GHz and 30 dB at
+  7–11 GHz, against the LFCN-3000+'s 30 dB and 20 dB. It is an 0805 part, so check the footprint before treating it as a drop-in.
+  It doubles the image rejection in dB, but −31 dBc is still far from what an analyser needs.
+- **A printed filter on its own makes things worse.** The 9-section stepped-impedance design (120/15 Ω on
+  0.508 mm RO4350B, 46 mm long) has the sharpest skirt: 0.6 dB at 3 GHz and 41 dB at 4.8 GHz. Its line
+  lengths repeat, though. The high-impedance sections reach λ/2 at 11–13 GHz, so a passband reappears right
+  in the image band, and again above 20 GHz.
+- **The two together work.** The LTCC part handles 4–8 GHz, where the printed filter's skirt is still
+  rising. A printed filter with a higher cutoff (5.2 GHz, 31 mm) handles 8–16 GHz, and its own re-entry at
+  17–19 GHz falls where the LTCC part still gives 20–25 dB. The image goes from −15 to −88 dBc, and the
+  printed section costs nearly nothing in the passband.
+- **Unknowns.**
+  - The printed results assume a 60 dB leakage floor around the filter (lid, via fences).
+  - Above 15 GHz the LFCG mask is assumed.
+  - The cascade's dB are added, ignoring reflections between the two filters.
+  - The 5×1 and 7×1 levels come from the assumed square-wave LO.
+  - The next step is an EM simulation of the printed section and the vendor .s2p.
+- **What no low-pass can fix:** the 3×1 response whose input lies inside the passband. It is −9 dBc at
+  tunings above 2.85 GHz (input at 2.6–3.05 GHz). That needs the real ADL5801 spur data, a sub-band filter or a
+  different IF1 (Recommendation 4).
+
+### 2. 8, 10, 12 or 14 bits
+
+AD9204 (10-bit), AD9231 (12-bit) and AD9251 (14-bit) share one 64-lead footprint. AD9288 (8-bit) has a
+different package and a 1 V p-p full scale, 6 dB below the others'.
+
+| bits | part, 40 MSPS | SNR (1 ch) | DANL, specified chain | DANL, improved chain | full scale to floor in 1 kHz | largest quantisation spur, tone at −20 dBFS |
+|---|---|---|---|---|---|---|
+| 8 | [AD9288](https://www.analog.com/en/products/ad9288.html) | 47.5 dB | −124 dBm/Hz | −143.5 dBm/Hz | 93.5 dB | −69 dBFS |
+| 10 | [AD9204](https://www.analog.com/en/products/ad9204.html) | 61.3 dB | −132 | −151.3 | 107.0 dB | −77 dBFS |
+| 12 | AD9231 (as built) | 71.3 dB | −140.5 | −159.3 | 115.0 dB | −95 dBFS |
+| 14 | [AD9251](https://www.analog.com/en/products/ad9251.html) | 74.3 dB | −142.2 | −160.8 | 116.5 dB | −99 dBFS |
+
+- **The noise floor follows the ADC's SNR, not its bits.** The FFT's processing gain (43 dB from
+  20 MHz to 1 kHz) is the same for every part. Even 8 bits gives 93 dB from full scale to the floor in a
+  1 kHz RBW.
+- **14 bits adds little here.** The AD9251-40 is only 3 dB better in SNR, and in the improved chain the
+  analogue noise is already 41 % of the total. The step to 14 bits gains 1.5 dB at the same gain. To use
+  it you would add gain, which lowers the full-scale input by the same amount.
+- **What changes on screen is the spurs.** Quantisation spurs don't average down with RBW the way noise
+  does. Undithered, they sit near a fixed level in dBFS: −60 to −69 for 8 bits, −74 to −78 for 10 bits
+  and about −95 for 12 bits. For 14 bits the assumed −90 dBc harmonics take over. Against the 1 kHz noise
+  floor (about −90 dBFS for 8 bits, −114 for 12 bits), they stand clear of it.
+- **The chain doesn't dither the ADC.** The analogue noise at the ADC input is 0.03 LSB rms for 8 bits,
+  0.2 for 12 and 0.8 for 14. With 8 or 10 bits a displayed spur-free range of about 60–75 dB is all you
+  get, unless you add out-of-band dither or a lot more gain.
+- **Recommendation:** keep the 12-bit AD9231 on the shared footprint, which leaves the AD9251 as an
+  option.
+
+### 3. Input step attenuator, then a bypassable LNA
+
+The chain becomes [ADRF5720](https://www.analog.com/en/products/adrf5720.html) (9 kHz–40 GHz,
+0.5 dB steps; 2 dB loss at ≤ 3 GHz estimated) → [HMC8410](https://www.analog.com/en/products/hmc8410lp2fe.html)
+(19.5 dB, NF 1.3 dB, OIP3 +33 dBm, OP1dB +20 dBm) or a 1 dB bypass → LFCG-3000+ → the improved chain.
+
+![attenuator and LNA](opt_frontend.png)
+
+| setting | NF | DANL | IIP3 | input at ADC full scale | full scale to floor (1 kHz) |
+|---|---|---|---|---|---|
+| improved chain, no attenuator or LNA | 14.7 dB | −159.3 dBm/Hz | +4.0 dBm | −14.3 dBm | 115 dB |
+| attenuator 0 dB, LNA bypassed | 17.6 | −156.4 | +6.9 | −11.4 | 115 |
+| attenuator 30 dB, LNA bypassed | 47.6 | −126.4 | +36.9 | +18.6 | 115 |
+| attenuator 0 dB, LNA on | **4.2** | **−169.8** | −13.6 | −31.9 | 108 |
+| attenuator 20 dB, LNA on | 24.2 | −149.8 | +6.4 | −11.9 | 108 |
+
+- **The attenuator moves the window; it doesn't widen it.** DANL and the full-scale input rise dB for
+  dB, and the range between them stays at 115 dB. That is how an analyser handles large signals, and it
+  is the reference-level control. The ADRF5720's 2 dB is paid at every setting.
+- **The LNA buys 13 dB of sensitivity:** DANL −156 → −170 dBm/Hz.
+- **With the LNA and the 20 dB IF amplifier both in, the gain is too high.** At 42 dB of gain the analogue
+  noise is well above the ADC's, so 7 dB of the ADC's range is lost (108 instead of 115 dB). The ADL5380 is
+  then driven hard enough to set IIP3 at −13.6 dBm. The fix is to make the gain after the mixers
+  adjustable, which is question 4.
+- **Order: attenuator, then LNA, then low-pass.**
+  - The attenuator protects the LNA.
+  - The low-pass after the LNA removes the LNA's noise at the image frequencies (the HMC8410 has gain to
+    10 GHz).
+  - The LNA's own second harmonic of a signal below 1.5 GHz lands inside the band. The analyser's
+    second-harmonic distortion with the LNA on is therefore set by the LNA's IIP2. That is not modelled,
+    because no IIP2 for the HMC8410 was found. It is the usual reason an analyser's preamp is switchable.
+
+### 4. Gain control just before the ADC: step attenuator and driver, or a differential VGA
+
+The chain is now: attenuator → HMC8410 → LFCG-3000+ → ADL5801 → band-pass → ADL5380, with **no IF gain
+block**, then baseband gain → AAF → ADC. The VGA is [LMH6401](https://www.ti.com/product/LMH6401)-like:
+−6 to 26 dB, NF 7.7 dB at full gain, OIP3 +43 dBm. The alternative is a step attenuator plus a *generic*
+14 dB fully-differential driver.
+
+| baseband gain | NF | DANL | IIP3 | input at full scale | full scale to floor (1 kHz) |
+|---|---|---|---|---|---|
+| fixed 20 dB IF amplifier (question 3, LNA on) | 4.2 dB | −169.8 | −13.6 | −31.9 | 108 dB |
+| VGA at −6 dB | 22.5 | −151.5 | +5.3 | −5.9 | 116 |
+| VGA at 6 dB | 11.4 | −162.6 | +4.8 | −17.9 | 115 |
+| VGA at 16 dB | 6.0 | −168.0 | +1.7 | −27.9 | 110 |
+| VGA at 26 dB | 4.8 | −169.2 | −6.1 | −36.7 | 103 |
+| attenuator 0 dB + driver (13 dB net) | 6.5 | −167.5 | +3.7 | −24.9 | 113 |
+
+- **Gain at baseband instead of at 5.8 GHz:**
+  - It no longer overdrives the ADL5380.
+  - At 16 dB, IIP3 is 15 dB better than with the fixed IF amplifier (+1.7 against −13.6 dBm), for 1.8 dB
+    more NF.
+  - The gain setting now chooses where in the 103–116 dB range the window sits, between ADC-noise-limited
+    and analogue-noise-limited.
+- **VGA or attenuator + driver: the same thing.** The LMH6401 is itself an attenuator ahead of a fixed
+  amplifier, so in both its NF rises about dB for dB as gain is turned down. The results are within 1 dB.
+  - The VGA is one part, set in 1 dB steps over SPI.
+  - The attenuator and driver (e.g. an ADA4930-class driver) leave you free to choose for distortion at
+    20 MHz and for cost.
+- **Its place relative to the AAF matters more than which kind of part it is.** With the VGA at 16 dB, tested in each position:
+
+  | placement | NF | IIP3, tones 30/60 MHz outside the capture | 1 dB compression, blocker 30 MHz out |
+  |---|---|---|---|
+  | VGA, then AAF | 6.0 dB | +1.8 dBm (VGA) | −20.5 dBm (VGA) |
+  | AAF, then VGA | 12.3 dB | +5.3 dBm | +3.5 dBm (LNA) |
+  | **roofing filter (18 MHz, 5th-order), VGA, AAF** | **6.1 dB** | **+5.3 dBm** | **+3.5 dBm** |
+
+  - Ahead of the AAF, the VGA sees the whole 150 MHz the IF band-pass lets through. A signal 30 MHz
+    outside the capture compresses it at −20.5 dBm.
+  - After the AAF, its wideband noise is not filtered. The ADC's 700 MHz input bandwidth folds about
+    35 Nyquist zones of that noise into the capture, costing 6 dB of NF.
+  - A light roofing filter before the VGA and the AAF after it gets both.
+- **Gain is set by total power.** The ADC and the VGA clip on everything inside the IF band-pass, not on
+  the signal you're looking at, so the ranging logic has to measure total power.
+- **I and Q must track.** A gain-step mismatch between the two channels' VGAs adds to the ADL5380's
+  imbalance. 0.25 dB of extra mismatch takes the image rejection from 38 to 33 dB, and 0.5 dB takes it to
+  29 dB. The digital I/Q correction (Recommendation 5) therefore needs a calibration for each gain state.
+
+### Where this leaves the line-up
+
+ADRF5720 → HMC8410 (bypassable) → LFCG-3000+ + printed 5 GHz low-pass → ADL5801 → ZVBP-5800-S+ → ADL5380 →
+roofing filter → VGA or attenuator + driver → AAF → AD9231.
+
+- **Sensitivity and window:** best DANL about −169 dBm/Hz (LNA on, baseband gain at the top of its range).
+  The window spans 103–116 dB in 1 kHz, depending on the baseband gain. The two attenuators move full
+  scale from about −37 dBm up past +20 dBm.
+- **Spurious responses:** the remaining out-of-band ones are at −40 to −60 dBc. The in-band ones, the 3×1
+  crossing near 2.9 GHz and the I/Q image, are handled by Recommendations 4 and 5.

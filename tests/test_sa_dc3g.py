@@ -1,6 +1,8 @@
 """The DC-3 GHz analyser example (examples/sa_dc3g): its netlists load, and the figures README.md quotes hold."""
+import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from hetsim import load
@@ -45,3 +47,42 @@ def test_budget_improved():
 def test_iq_image_from_adl5380_imbalance():
     c, st = load(DIR / "sa_dc3g_improved.yaml")
     assert c["dem"].image_rejection_db() == pytest.approx(38.2, abs=0.2)
+
+
+# ---------------------------------------------------------------- design options (explore_sa_dc3g.py)
+def _explore():
+    import importlib
+    if str(DIR) not in sys.path:
+        sys.path.insert(0, str(DIR))
+    return importlib.import_module("explore_sa_dc3g")
+
+
+def test_printed_lowpass_passband_and_reentry():
+    e = _explore()
+    f = np.array([3e9, 4.8e9, 8.6e9, 12.2e9])
+    s21, _, length = e.stepped_impedance(f, 3.45e9)
+    il = -20 * np.log10(np.abs(s21))
+    assert il[0] < 1.0 and il[1] > 35 and il[2] > 50
+    assert il[3] < 20               # the high-Z lines near half a wavelength: passband comes back
+    assert 0.03 < length < 0.06
+
+
+def test_lna_and_attenuator_move_the_window():
+    e = _explore()
+    off = e.budget(e.variant(lpf="lfcg", att=0, lna="bypass"))
+    on = e.budget(e.variant(lpf="lfcg", att=0, lna="on"))
+    pad = e.budget(e.variant(lpf="lfcg", att=20, lna="bypass"))
+    assert on["danl"] < off["danl"] - 12
+    assert abs((pad["ip1"] - pad["danl"]) - (off["ip1"] - off["danl"])) < 0.3   # same window, moved
+    assert abs(pad["danl"] - off["danl"] - 20) < 0.3
+
+
+def test_baseband_gain_placement():
+    e = _explore()
+    kw = dict(lpf="lfcg", att=0, lna="on", ifamp=None)
+    before = e.budget(e.variant(bb=("vga", 16, "before"), **kw), offset=30e6)
+    after = e.budget(e.variant(bb=("vga", 16, "after"), **kw), offset=30e6)
+    split = e.budget(e.variant(bb=("vga", 16, "split"), **kw), offset=30e6)
+    assert after["nf"] > before["nf"] + 4          # VGA noise folds without the AAF after it
+    assert split["nf"] < before["nf"] + 0.5
+    assert split["ip1_blk"] > before["ip1_blk"] + 15
