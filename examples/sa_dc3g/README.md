@@ -18,6 +18,16 @@ python -m hetsim budget examples/sa_dc3g/sa_dc3g.yaml examples/sa_dc3g/sa_dc3g_i
 python -m hetsim app examples/sa_dc3g/sa_dc3g.yaml   # interactive
 ```
 
+## Schematic
+
+As specified (`sa_dc3g.yaml`):
+
+![schematic, as specified](schematic_specified.png)
+
+With the recommended IF gain block and anti-alias filter (`sa_dc3g_improved.yaml`):
+
+![schematic, improved](schematic_improved.png)
+
 ## Summary
 
 | at 1 GHz, 1 kHz RBW | as specified | + IF gain + anti-alias filter |
