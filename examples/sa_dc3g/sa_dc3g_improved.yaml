@@ -1,0 +1,123 @@
+# DC-3 GHz spectrum analyser, the specified chain PLUS two recommended additions (generic, not datasheet parts):
+#   ifamp  20 dB IF gain block at 5.8 GHz after the band-pass, so the ADC no longer sets the noise figure
+#   aaf    7th-order elliptic anti-alias low-pass at 16 MHz in each of I and Q, so the 150 MHz IF band can't alias
+#
+# Base design: up-convert to 5.8 GHz, then I/Q to complex baseband.
+#
+#   input -> LFCN-3000+ low-pass -> ADL5801 mixer (LO1 = 5.8 GHz - F) -> ZVBP-5800-S+ band-pass
+#         -> ADL5380 I/Q demodulator (LO2 = 5.8 GHz) -> AD9231-40 dual 12-bit 40 MSPS ADC
+#
+# The input F lands at 5.8 GHz + (RF - F) and at complex baseband +(RF - F): no spectral inversion.
+# Each tuning step captures +/-20 MHz complex (about +/-16 MHz usable).
+#
+# Levels are in dBm into 50 ohm. After the ADL5380 they are "50-ohm equivalent": the voltage across the
+# node, expressed as the power it would deliver into 50 ohm. That is how the datasheet's voltage conversion
+# gain and the ADC's 2 V p-p full scale (0.707 V rms = +10 dBm) both fit.
+#
+# One iq_mixer + one adc stand for the I/Q pair (hetsim's convention, README "Comparing architectures").
+# `sideband: upper` shows the positive half of the complex capture (RF above the tuned frequency);
+# switch to `lower` for the negative half. Provenance of every number: README.md in this folder.
+#
+#   python -m hetsim budget examples/sa_dc3g/sa_dc3g.yaml --tone RF --bw 1kHz --offset 1MHz
+#   python examples/sa_dc3g/run_sa_dc3g.py          # the full report
+name: DC-3 GHz analyser (with IF gain and anti-alias filter)
+blocks:
+  ant:
+    type: source
+    tones:
+      - {name: RF, band: [1MHz, 3GHz], mode: tune, freq: 1.005GHz, power: -30}
+  lpf:                       # Mini-Circuits LFCN-3000+, spec-table mask (lfcn_3000_mask.s2p)
+    type: sparam
+    file: lfcn_3000_mask.s2p
+  lo1:                       # tracks the tuned frequency F: LO1 = 5.8 GHz - F (2.8 to 5.8 GHz)
+    type: source
+    tones:
+      - {name: LO1, band: [2.8GHz, 5.8GHz], mode: tune, freq: 4.8GHz, power: 0}
+    harmonics_dbc: [-20]     # synthesiser 2nd harmonic, assumed (no LO part was specified)
+  mix1:                      # ADL5801 active mixer, used as an up-converter
+    type: mixer
+    conversion_loss_db: -1.8 # power conversion gain 1.8 dB
+    nf_db: 9.75              # SSB NF
+    iip3_dbm: 28.5
+    iip2_dbm: 55             # assumed
+    lo_rf_isolation_db: 40   # LO leakage better than -40 dBm at 0 dBm LO
+    lo_if_isolation_db: 40
+    rf_if_isolation_db: 30   # assumed
+    lo_drive_dbm: 0
+    lo_waveform: square      # limiting LO buffer: 3x1 at 9.5 dBc, 5x1 at 14 dBc...
+    spur_table:              # even-order entries assumed (Gilbert cell), dBc at -10 dBm RF
+      name: adl5801_assumed
+      ref_rf_dbm: -10
+      entries: {"2,1": 50, "1,2": 65, "2,2": 65, "1,3": 75, "3,3": 75}
+    max_order: 8
+  bpf:                       # Mini-Circuits ZVBP-5800-S+: 5725-5875 MHz, 0.8 dB, >= 50 (54 typ) dB DC-5.2 GHz
+    type: filter
+    response: bandpass
+    family: cheby1
+    order: 4
+    f1: 5.71GHz
+    f2: 5.89GHz
+    ripple_db: 0.1
+    insertion_loss_db: 0.8
+    max_rejection_db: 54
+  ifamp:                     # GENERIC IF gain block (recommendation): 20 dB, NF 2 dB, OIP3 +33 dBm, OP1dB +20 dBm
+    type: amplifier
+    gain_db: 20
+    nf_db: 2
+    oip3_dbm: 33
+    op1db_dbm: 20
+  lo2:
+    type: source
+    tones:
+      - {name: LO2, freq: 5.8GHz, power: 0}
+  dem:                       # ADL5380 quadrature demodulator at 5.8 GHz
+    type: iq_mixer
+    sideband: upper
+    conversion_loss_db: -4.5 # voltage conversion gain, 50-ohm equivalent (estimated at 5.8 GHz)
+    nf_db: 15.5
+    iip3_dbm: 25             # estimated at 5.8 GHz (29.7 at 0.9 GHz, 28 at 1.9 and 2.7 GHz)
+    iip2_dbm: 55             # estimated at 5.8 GHz
+    gain_imbalance_db: 0.1   # 0.07 dB at 0.9 GHz; estimated at 5.8 GHz
+    phase_imbalance_deg: 1.25
+    lo_rf_isolation_db: 55   # assumed
+    lo_drive_dbm: 0
+  dbw:                       # ADL5380 baseband output bandwidth (assumed 390 MHz, 2 poles)
+    type: filter
+    response: lowpass
+    family: butter
+    order: 2
+    fc: 390MHz
+  aaf:                       # GENERIC anti-alias low-pass (recommendation), one per I and Q channel
+    type: filter
+    response: lowpass
+    family: ellip
+    order: 7
+    fc: 16MHz
+    ripple_db: 0.1
+    stop_db: 75
+    insertion_loss_db: 0.5
+  adc:                       # AD9231-40 pair: 2 V p-p = +10 dBm; SNR 71.3 dBFS per channel, +3 dB for I/Q pair
+    type: adc
+    sample_rate: 40MHz
+    bits: 12
+    full_scale_dbm: 10
+    snr_db: 74.3
+    hd2_dbc: -95
+    hd3_dbc: -94
+    analog_bw: 700MHz
+chain: [ant, lpf, mix1, bpf, ifamp, dem, dbw, aaf, adc]
+wires:
+  - [lo1.out, mix1.lo]
+  - [lo2.out, dem.lo]
+layout:
+  ant: {x: 0, y: 0}
+  lpf: {x: 140, y: 0}
+  lo1: {x: 280, y: -120}
+  mix1: {x: 280, y: 0}
+  bpf: {x: 420, y: 0}
+  ifamp: {x: 560, y: 0}
+  lo2: {x: 700, y: -120}
+  dem: {x: 700, y: 0}
+  dbw: {x: 840, y: 0}
+  aaf: {x: 980, y: 0}
+  adc: {x: 1120, y: 0}

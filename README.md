@@ -1264,6 +1264,7 @@ Each netlist's header lists the commands to run on it.
 | `vhf_reactive_pad.yaml` | Reactive filters on both mixer ports, settled by a pad. Also shows the RF port's match improving at the one frequency that converts into the IF passband |
 | `reflections.py` | The cable's ripple and a reactive filter's return loss, plotted, and both solvers on each |
 | `spectrum_analyser.yaml`, `spectrum_analyser_highband.yaml` | Swept analysers with detector and X/Y display, for the desktop app: dual conversion, and a single-conversion high band |
+| `sa_dc3g/` | A DC–3 GHz analyser design study from datasheet parts (LFCN-3000+, ADL5801, ZVBP-5800-S+, ADL5380, AD9231-40): budget, DANL, spurious and residual responses, aliasing of a complex I/Q capture, with a written report |
 
 ![Left: phased VSWR rippling between the in-phase limit and below the power-added average along 10 m of coax. Right: a reactive filter's return loss, with four reflection zeros in band and near 0 dB out of band.](examples/reflections.png)
 
