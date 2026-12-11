@@ -1,0 +1,144 @@
+# DC-3 GHz spectrum analyser: the RECOMMENDED line-up (README "Recommended configuration").
+#
+#   input -> PE43711 step attenuator -> [HMC8410 LNA | bypass] -> LFCG-3000+ + printed 5.2 GHz low-pass
+#         -> ADL5801 (LO1 = 5.8 GHz - F) -> BFCN-5750+ band-pass -> ADL5380 (LO2 = 5.8 GHz)
+#         -> per I and Q: roofing low-pass -> fixed-gain differential ADC driver -> anti-alias low-pass
+#         -> AD9231-40 dual 12-bit 40 MSPS
+#
+# Against sa_dc3g_improved.yaml: the $470 cavity band-pass becomes an SMT LTCC part, the 5.8 GHz IF gain
+# block moves to baseband (after the demodulator, behind a roofing filter), and an input attenuator and a
+# switchable LNA set the reference level. Shown with the LNA in and 0 dB attenuation; the bypass state
+# replaces `lna` with a through (explore: recommend_sa_dc3g.py), the attenuator setting adds to att.loss_db.
+#
+# Levels after the ADL5380 are 50-ohm equivalent, as in the other two netlists.
+#   python examples/sa_dc3g/recommend_sa_dc3g.py      # the analyses quoted in README.md
+name: DC-3 GHz analyser (recommended)
+blocks:
+  ant:
+    type: source
+    tones:
+      - {name: RF, band: [1MHz, 3GHz], mode: tune, freq: 1.005GHz, power: -40}
+  att:                       # pSemi PE43711, 9 kHz-6 GHz, 31.75 dB in 0.25 dB steps; 1.6 dB loss at 3 GHz (est.)
+    type: attenuator
+    loss_db: 1.6
+  sw1:                       # LNA bypass switch, generic SPDT (9 kHz-6 GHz class), 0.5 dB
+    type: attenuator
+    loss_db: 0.5
+  lna:                       # ADI HMC8410: 19.5 dB, NF 1.1-1.6 dB (0.3-3 GHz), OIP3 +33 dBm, OP1dB +20 dBm
+    type: amplifier
+    gain_db: 19.5
+    nf_db: 1.3
+    oip3_dbm: 33
+    op1db_dbm: 20
+  sw2:
+    type: attenuator
+    loss_db: 0.5
+  lpf:                       # LFCG-3000+ then a printed 5.2 GHz stepped-impedance low-pass (explore_sa_dc3g.py)
+    type: sparam
+    file: lfcg_plus_printed.s2p
+  lo1:
+    type: source
+    tones:
+      - {name: LO1, band: [2.8GHz, 5.8GHz], mode: tune, freq: 4.8GHz, power: 0}
+    harmonics_dbc: [-20]     # assumed, as in the other netlists
+  mix1:                      # ADL5801, as in sa_dc3g.yaml
+    type: mixer
+    conversion_loss_db: -1.8
+    nf_db: 9.75
+    iip3_dbm: 28.5
+    iip2_dbm: 55
+    lo_rf_isolation_db: 40
+    lo_if_isolation_db: 40
+    rf_if_isolation_db: 30
+    lo_drive_dbm: 0
+    lo_waveform: square
+    spur_table:
+      name: adl5801_assumed
+      ref_rf_dbm: -10
+      entries: {"2,1": 50, "1,2": 65, "2,2": 65, "1,3": 75, "3,3": 75}
+    max_order: 8
+  bpf:                       # Mini-Circuits BFCN-5750+ LTCC, 5650-5850 MHz, 1.85 dB typ. Skirts: 3rd order,
+    type: filter             # stopband capped at 25 dB -- a PESSIMISTIC estimate, the datasheet points are sparse
+    response: bandpass
+    family: cheby1
+    order: 3
+    f1: 5.65GHz
+    f2: 5.85GHz
+    ripple_db: 0.1
+    insertion_loss_db: 1.85
+    max_rejection_db: 25
+  lo2:
+    type: source
+    tones:
+      - {name: LO2, freq: 5.8GHz, power: 0}
+  dem:                       # ADL5380, as in sa_dc3g.yaml
+    type: iq_mixer
+    sideband: upper
+    conversion_loss_db: -4.5
+    nf_db: 15.5
+    iip3_dbm: 25
+    iip2_dbm: 55
+    gain_imbalance_db: 0.1
+    phase_imbalance_deg: 1.25
+    lo_rf_isolation_db: 55
+    lo_drive_dbm: 0
+  dbw:
+    type: filter
+    response: lowpass
+    family: butter
+    order: 2
+    fc: 390MHz
+  roof:                      # GENERIC LC roofing low-pass, keeps out-of-capture signals off the driver
+    type: filter
+    response: lowpass
+    family: ellip
+    order: 5
+    fc: 18MHz
+    ripple_db: 0.1
+    stop_db: 40
+    insertion_loss_db: 0.3
+  drv:                       # fully-differential ADC driver, ADA4930-2 class (one dual for I and Q); GENERIC figures
+    type: amplifier
+    gain_db: 14
+    nf_db: 9
+    oip3_dbm: 45
+    op1db_dbm: 17
+  aaf:                       # GENERIC anti-alias low-pass, as in sa_dc3g_improved.yaml
+    type: filter
+    response: lowpass
+    family: ellip
+    order: 7
+    fc: 16MHz
+    ripple_db: 0.1
+    stop_db: 75
+    insertion_loss_db: 0.5
+  adc:                       # AD9231-40, as in sa_dc3g.yaml
+    type: adc
+    sample_rate: 40MHz
+    bits: 12
+    full_scale_dbm: 10
+    snr_db: 74.3
+    hd2_dbc: -95
+    hd3_dbc: -94
+    analog_bw: 700MHz
+chain: [ant, att, sw1, lna, sw2, lpf, mix1, bpf, dem, dbw, roof, drv, aaf, adc]
+wires:
+  - [lo1.out, mix1.lo]
+  - [lo2.out, dem.lo]
+layout:
+  ant: {x: 0, y: 0}
+  att: {x: 120, y: 0}
+  sw1: {x: 240, y: 0}
+  lna: {x: 360, y: 0}
+  sw2: {x: 480, y: 0}
+  lpf: {x: 600, y: 0}
+  lo1: {x: 720, y: -120}
+  mix1: {x: 720, y: 0}
+  bpf: {x: 840, y: 0}
+  lo2: {x: 960, y: -120}
+  dem: {x: 960, y: 0}
+  dbw: {x: 1080, y: 0}
+  roof: {x: 1200, y: 0}
+  drv: {x: 1320, y: 0}
+  aaf: {x: 1440, y: 0}
+  adc: {x: 1560, y: 0}

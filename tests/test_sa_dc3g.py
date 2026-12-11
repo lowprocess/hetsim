@@ -86,3 +86,25 @@ def test_baseband_gain_placement():
     assert after["nf"] > before["nf"] + 4          # VGA noise folds without the AAF after it
     assert split["nf"] < before["nf"] + 0.5
     assert split["ip1_blk"] > before["ip1_blk"] + 15
+
+
+# ---------------------------------------------------------------- recommended line-up (recommend_sa_dc3g.py)
+def test_recommended_lineup():
+    _explore()
+    import importlib
+    r = importlib.import_module("recommend_sa_dc3g")
+    on, byp = r.budget(r.state(0, "on")), r.budget(r.state(0, "bypass"))
+    assert on["nf"] == pytest.approx(7.2, abs=0.3) and on["iip3"] == pytest.approx(5.0, abs=0.5)
+    assert byp["ip1"] - on["ip1"] > 18
+    blk = r.budget(r.state(0, "on"), offset=30e6)
+    assert blk["ip1_blk"] > on["ip1"] + 20          # roofing filter keeps out-of-capture blockers off the driver
+
+
+def test_dual_if_moves_spurs_not_the_wanted():
+    _explore()
+    import importlib
+    r = importlib.import_module("recommend_sa_dc3g")
+    (a, _), (b, _) = r.dual_if(1e9, 1e9 + 4e6, 1)
+    assert a == pytest.approx(b, abs=1e3)
+    (a, _), (b, _) = r.dual_if(2.95e9, 2 * r.IF1 - 3 * 2.95e9 - 4e6, -3)
+    assert abs(b - a) == pytest.approx(20e6, abs=1e3)

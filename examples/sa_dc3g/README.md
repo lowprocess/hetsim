@@ -13,11 +13,15 @@
 | `results.md` | the full generated tables, which this page quotes |
 | `explore_sa_dc3g.py` | the design-options study (low-pass, ADC resolution, input attenuator/LNA, baseband gain); writes `options.md`, two plots and the filter files below |
 | `options.md` | its generated tables |
+| `sa_dc3g_recommended.yaml` | **the recommended line-up** (cost and performance), LNA in, 0 dB attenuation |
+| `recommend_sa_dc3g.py` | checks and costs it against the other line-ups; writes `recommended.md` |
+| `recommended.md` | its generated tables |
 | `lfcg_3000_mask.s2p`, `printed_lpf.s2p`, `lfcg_plus_printed.s2p` | the alternative low-passes: LFCG-3000+ mask, a printed stepped-impedance filter computed from its lines, and the two in cascade |
 
 ```
 python examples/sa_dc3g/run_sa_dc3g.py          # about 3 minutes on 4 cores
 python examples/sa_dc3g/explore_sa_dc3g.py      # design options, about 2 minutes
+python examples/sa_dc3g/recommend_sa_dc3g.py    # recommended line-up, about 4 minutes
 python -m hetsim budget examples/sa_dc3g/sa_dc3g.yaml examples/sa_dc3g/sa_dc3g_improved.yaml --tone RF --bw 1kHz --offset 1MHz
 python -m hetsim app examples/sa_dc3g/sa_dc3g.yaml   # interactive
 ```
@@ -394,3 +398,68 @@ roofing filter → VGA or attenuator + driver → AAF → AD9231.
   scale from about −37 dBm up past +20 dBm.
 - **Spurious responses:** the remaining out-of-band ones are at −40 to −60 dBc. The in-band ones, the 3×1
   crossing near 2.9 GHz and the I/Q image, are handled by Recommendations 4 and 5.
+
+## Recommended configuration
+
+This line-up takes the design options above and weighs them against price. It is in
+`sa_dc3g_recommended.yaml`, and `recommend_sa_dc3g.py` checks it against the other line-ups and costs it.
+Every number below is in [`recommended.md`](recommended.md).
+
+![schematic, recommended](schematic_recommended.png)
+
+```
+input → PE43711 step attenuator → [HMC8410 LNA | bypass] → LFCG-3000+ → printed 5.2 GHz low-pass
+      → ADL5801 → BFCN-5750+ → ADL5380 → (I and Q) LC roofing filter → ADA4930-2 driver, 14 dB
+      → LC anti-alias filter → AD9231-40
+```
+
+| line-up | signal-path parts, approx. | NF | DANL | input at full scale | out-of-band responses at 1 GHz |
+|---|---|---|---|---|---|
+| specified | $537 | 33.5 dB | −140.5 dBm/Hz | +5.1 dBm | −18 dBc (image), ADC aliases at 0 dBc |
+| improved (first study) | $546 | 14.7 | −159.3 | −14.3 | −18 dBc (image) |
+| all the premium options (ADRF5720, cavity BPF, two VGAs, 14-bit) | $820 | ≈ 6.5 (est. from the rows in `recommended.md`) | ≈ −167.5 | adjustable | as recommended |
+| **recommended**, LNA on | **$184** | **7.2** | **−166.7** | −23.7 | **−47 dBc** (5×1) |
+| recommended, LNA bypassed | | 24.4 | −149.5 | −4.2 | |
+
+Prices are single-unit distributor listings: [PE43711](https://www.digikey.com/en/products/detail/psemi/PE43711B-Z/5269636),
+[ADRF5720](https://www.digikey.com/en/products/detail/analog-devices-inc/ADRF5720BCCZN/9607385),
+[ZVBP-5800-S+](https://ichome.com/product-detail/mini-circuits/zvbp-5800-s), [BFCN-5750+](https://www.minicircuits.com/pdfs/BFCN-5750+.pdf),
+[HMC8410](https://www.digikey.com/en/products/detail/analog-devices-inc/HMC8410LP2FE/6190444),
+[LMH6401](https://www.digikey.com/en/products/detail/texas-instruments/LMH6401IRMZT/5308300),
+[ADL5801](https://www.digikey.com/en/products/detail/analog-devices-inc/ADL5801ACPZ-R7/2261216),
+[ADL5380](https://shop.richardsonrfpd.com/Products/Product/ADL5380ACPZ),
+[AD9231-40 / AD9251-40](https://www.findchips.com/search/ad9251bcpz-40), [LFCG-3000+](https://www.lcsc.com/product-detail/C4989784.html),
+[ADA4930-2](https://www.analog.com/en/products/ada4930-2.html). The bypass switches are estimated. The
+table leaves out the LO synthesisers, clock, power and FPGA. The synthesisers will probably cost as much as
+this whole list, and they set the phase noise, which is not modelled here.
+
+**What each choice buys, and what it costs:**
+
+| choice | instead of | why |
+|---|---|---|
+| **BFCN-5750+** LTCC band-pass, about $14 | ZVBP-5800-S+ cavity filter, about $470 | The I/Q demodulator and the anti-alias filter do the selecting, so the band-pass only has to keep total power down. Modelled pessimistically (3rd order, rejection capped at 25 dB), it adds no response and no residual. It costs 1 dB more loss. This one change saves more than every other part costs. |
+| **PE43711** step attenuator, about $9 | ADRF5720, about $140 | It covers 9 kHz–6 GHz, which is enough for a 3 GHz input. Loss is about 1.6 dB and IIP3 +57 dBm. The ADRF5720 is a 40 GHz part. |
+| **HMC8410 LNA with a bypass**, about $75 including switches | no LNA | Sensitivity improves by 17 dB (NF 24.4 → 7.2 dB). The bypass adds about 20 dB at the top of the range: full scale reaches +26 dBm at 30 dB attenuation, against +6 dBm with the LNA always in. It also keeps the LNA's second harmonic out at high levels. |
+| **LFCG-3000+ + printed 5.2 GHz low-pass**, about $5 | LFCN-3000+ alone | The image goes from −18 to below −80 dBc, and the worst out-of-band response from −18 to −47 dBc. The printed section costs board area only. |
+| **gain at baseband**: a 14 dB dual driver behind a roofing filter, about $14 | the 20 dB IF amplifier at 5.8 GHz | The demodulator is no longer overdriven: IIP3 with the LNA on is +5.0 dBm, not −13.6. Out-of-capture blockers compress the chain only at +3.6 dBm, and the LNA sets that limit. |
+| **fixed driver**, $10 | two LMH6401 VGAs, $53 | The input attenuator and the LNA switch already set the reference level. A VGA at 16 dB gives the same result within 0.3 dB (NF 7.0 against 7.2). |
+| **AD9231-40** (12-bit), $39 | AD9204 (10-bit, $15) / AD9251 (14-bit, $45) | The 10-bit part costs 8 dB of floor and brings its spurs up to −77 dBFS. The 14-bit part gains 0.9 dB here. Lay out the shared footprint and fit the AD9251 later if that's wanted. |
+
+**Firmware features, which cost nothing in parts:**
+
+1. **I/Q correction per tuning step and gain state.** This is the only fix for the −38 dBc I/Q image.
+2. **Dual-IF acquisition.** Take each step twice, with IF1 at 5.80 and then 5.81 GHz (both LOs moved by
+   10 MHz), and keep the minimum.
+   - The wanted response doesn't move. Every other response moves by a multiple of the shift.
+   - Simulated: the 3×1 response that no filter can reach (input 2.746 GHz, tuned to 2.95 GHz) moves from
+     4 to 24 MHz and leaves the capture. The image moves from 4 to 16 MHz.
+   - That handles the −9.5 dBc 3×1 crossing at 2.85–3 GHz and the −25 dBc 3×1 response at 2.5 GHz.
+   - It costs twice the sweep time, and a spur survives only if real signals sit at both of the input
+     frequencies that would produce it.
+
+**Still open:**
+- the ADL5801's measured spur table, which replaces the assumed square-LO levels;
+- vendor .s2p data, or an EM simulation, for the printed low-pass and the BFCN-5750+;
+- the HMC8410's IIP2;
+- LO residuals: −58 dBm at the input with the LNA on, about −41 dBm bypassed;
+- choosing and modelling the two synthesisers.
